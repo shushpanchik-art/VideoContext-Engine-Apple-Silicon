@@ -8,9 +8,9 @@ export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
 command -v brew >/dev/null || fail 'Установите Homebrew.'
 xcode-select -p >/dev/null && xcrun --find swiftc >/dev/null || fail 'Установите Xcode Command Line Tools.'
 mode=clean
-if [[ "$#" == 2 && "$1" == --checkout ]]; then
+if [[ "$#" == 3 && "$1" == --checkout ]]; then
   old="$2"
-  project="$source_dir"
+  project="$3"
   mode=update
 else
   [[ "$#" == 0 && -f "$source_dir/.vce-distribution" && ! -e "$source_dir/.git" && ! -e "$source_dir/.venv" ]] ||
@@ -26,14 +26,29 @@ fi
 if /usr/sbin/lsof -nP -iTCP:7555 -sTCP:LISTEN >/dev/null || /usr/bin/pgrep -x VideoContextStatusBar >/dev/null; then
   fail 'Закройте приложение и остановите сервер.'
 fi
-if [[ "$mode" == clean ]]; then
-  if [[ -e "$project" ]]; then project="$(mktemp -d "$project.release.XXXXXX")"; else mkdir "$project"; fi
-  case "$project/" in "$source_dir/"*) rmdir "$project"; fail 'Распакуйте ZIP вне целевой папки.' ;; esac
-  trap 'rm -rf "$project"' EXIT
-  echo "Новый проект: $project"
-  /usr/bin/ditto "$source_dir" "$project"
-  touch "$project/.vce-clean-install"
+if [[ -e "$project" || "$project" != "$old" ]]; then
+  project="$(mktemp -d "${project%/}.release.XXXXXX")"
+else
+  mkdir "$project"
 fi
+project="$(cd "$project" && pwd -P)"
+created="$(stat -f '%d:%i' "$project")"
+discard_inactive_project() {
+  local active=""
+  [[ ! -L "$project" && "$(stat -f '%d:%i' "$project" 2>/dev/null)" == "$created" ]] || return 0
+  [[ ! -e "$project/.vce-install-recovery" ]] || return 0
+  if [[ -e "$pointer" || -L "$pointer" ]]; then
+    [[ -f "$pointer" && -r "$pointer" ]] || return 0
+    IFS= read -r active < "$pointer" || [[ -n "$active" ]] || return 0
+    [[ ! "$active" -ef "$project" ]] || return 0
+  fi
+  rm -rf "$project"
+}
+trap discard_inactive_project EXIT
+case "$project/" in "$source_dir/"*) fail 'Распакуйте ZIP вне целевой папки.' ;; esac
+echo "Новый проект: $project"
+/usr/bin/ditto "$source_dir" "$project"
+if [[ "$mode" == clean ]]; then touch "$project/.vce-clean-install"; fi
 brew list --versions python@3.11 >/dev/null || brew install python@3.11
 brew list --versions ffmpeg >/dev/null || brew install ffmpeg
 if [[ "$mode" == update ]]; then
@@ -59,5 +74,5 @@ VCE_PROJECT_DIR="$project" bash "$project/scripts/install_vce_recognition_langua
 if [[ "$mode" == update ]]; then
   "$python" -m unittest discover -s "$project/tests" -p test_vce_recognition_languages_patch.py
 fi
-trap - EXIT
 VCE_PROJECT_DIR="$project" bash "$project/macos/install_video_context_mac.command" --prepared "$mode"
+trap - EXIT

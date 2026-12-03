@@ -124,7 +124,18 @@ def verify(process, project, native, check, timeout=120):
     raise RuntimeError(f"Новый процесс {process.pid} не подтвердил готовность /ui. PID слушателей: {sorted(listener())}")
 
 
+class RecoveryError(RuntimeError):
+    """The candidate may still be in use; retain its files for recovery."""
+
+
 def stop_session(process):
+    try:
+        reap_session(process)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+        raise RecoveryError(f"Не удалось подтвердить остановку сеанса {process.pid}") from error
+
+
+def reap_session(process):
     # Foundation can put its Process child in a separate process group.
     # The session, created exclusively for this launch, also covers that case.
     for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -206,6 +217,29 @@ def restore_bundle(previous):
     privileged("/bin/mv", previous, APP)
 
 
+@contextlib.contextmanager
+def pending_changes(project, mode, backup):
+    marker = project / ".vce-install-recovery" if mode != "direct" else None
+    if marker:
+        with marker.open("x") as file:
+            print(backup, file=file)
+    undo = contextlib.ExitStack()
+    try:
+        yield undo
+    except BaseException as failure:
+        undo.close()  # If a restore fails, the marker must survive.
+        if marker and not isinstance(failure, RecoveryError):
+            marker.unlink()
+        raise
+    else:
+        undo.pop_all()
+        if marker:
+            try:
+                marker.unlink()
+            except OSError as error:
+                print(f"Установлено. Сохранена отметка восстановления: {error}", file=sys.stderr)
+
+
 def activate(project, signed, mode):
     project = project.resolve(strict=True)
     if POINTER.parent.is_symlink():
@@ -238,16 +272,23 @@ def activate_locked(project, signed, mode, scratch):
                         "--stage", scratch], check=True)
         check()
         require_stopped()
+        # Verify that this Terminal can enumerate its process session before launching anything.
+        output("/bin/ps", "-axo", "pid=")
         # Copy and verify on the destination volume before moving the installed bundle.
         stage = Path(output("sudo", "/usr/bin/mktemp", "-d", str(APP.parent / ".vce-install.XXXXXX")))
         incoming = stage / APP.name
         previous = stage / "previous.app"
         keep_backup = False
+        def put_back_bundle():
+            nonlocal keep_backup
+            restore_bundle(previous)
+            keep_backup = False
+
         try:
             privileged("/usr/bin/ditto", signed, incoming)
             privileged("/usr/bin/codesign", "--verify", "--strict", "--deep", incoming)
             check()
-            with contextlib.ExitStack() as undo:
+            with pending_changes(project, mode, stage) as undo:
                 timing = Path((scratch / "timing-path").read_text())
                 if (scratch / timing.name).exists() and not timing.is_relative_to((project / ".venv").resolve()):
                     raise ValueError(f"Whisper для исправления находится вне venv проекта: {timing}")
@@ -271,7 +312,7 @@ def activate_locked(project, signed, mode, scratch):
                         privileged("/bin/cp", "-p", POINTER, stage / "project_path")
                     privileged("/bin/mv", APP, previous)
                     keep_backup = True
-                    undo.callback(restore_bundle, previous)
+                    undo.callback(put_back_bundle)
                 privileged("/bin/mv", incoming, APP)
                 undo.callback(privileged, "/bin/mv", APP, incoming)
                 child = start([APP / "Contents/MacOS/VideoContextStatusBar", "--verify-install"], project)
@@ -287,11 +328,13 @@ def activate_locked(project, signed, mode, scratch):
                 except BaseException:
                     stop_session(child)
                     raise
-                undo.pop_all()
         finally:
             # Never discard a previous bundle if a rollback move itself failed.
             if not keep_backup:
-                privileged("/bin/rm", "-rf", stage)
+                try:
+                    privileged("/bin/rm", "-rf", stage)
+                except subprocess.CalledProcessError:
+                    print(f"Не удалось убрать служебную папку: {stage}", file=sys.stderr)
             else:
                 print(f"Каталог восстановления: {stage}", flush=True)
 

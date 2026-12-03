@@ -78,7 +78,7 @@ class InstallerTests(unittest.TestCase):
         shutil.copytree(ROOT / "macos" / APP, self.src / "macos" / APP)
         # The lightweight child serves the candidate's real patched HTML. No imports from VCE.
         self.http = self.root / "serve.py"
-        write(self.http, """import http.server,os,pathlib,subprocess
+        write(self.http, """import http.server,os,pathlib,socketserver,subprocess
 root=pathlib.Path(os.environ["SANDBOX"])
 (root/("test-pid-"+str(os.getpid()))).write_text(str(os.getsid(0)))
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -88,7 +88,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = (pathlib.Path(os.environ['VCE_PROJECT_DIR'])/'videocontext_web_ui.html').read_bytes()
         self.wfile.write(b"other UI" if os.environ.get("FAULT") == "wrong-ui" else body)
     def log_message(self,*args): pass
-server = http.server.HTTPServer(('127.0.0.1',int(os.environ['TEST_PORT'])),Handler)
+# Avoid HTTPServer.server_bind doing an external reverse DNS lookup on macOS.
+class LocalServer(socketserver.TCPServer):
+    allow_reuse_address = True
+server = LocalServer(('127.0.0.1',int(os.environ['TEST_PORT'])),Handler)
 probe = subprocess.run(["/usr/sbin/lsof","-nP","-t","-iTCP:"+os.environ["TEST_PORT"],"-sTCP:LISTEN"],capture_output=True,text=True)
 with (root/"listener.log").open("a") as log:
     print("pid",os.getpid(),"ppid",os.getppid(),"sid",os.getsid(0),"lsof",probe.returncode,probe.stdout.strip(),file=log)
@@ -102,6 +105,7 @@ server.serve_forever()
                 "pgrep": 'exit 1', "lsof": 'exit 1', "curl": 'exit 70',
                 "brew": '[[ "$1" != --prefix ]] || echo "$SANDBOX"',
                 "sudo": '[[ "$1" != -v ]] || exit 0\n'
+                        'if [[ "$FAULT" == rollback && "$1" == /bin/mv && "$2" == "$SANDBOX/Applications/VideoContext Engine.app" && "$3" == *".vce-install."*"/VideoContext Engine.app" ]]; then exit 78; fi\n'
                         'if [[ "$1" == /usr/bin/ditto && "$FAULT" == copy ]]; then exit 42; fi\nexec "$@"',
                 "open": '[[ "$FAULT" != open ]]',
                 "xcrun": '[[ "$1" != --find ]] || exit 0\ncp "$SANDBOX/native" "${!#}"',
@@ -139,7 +143,7 @@ import os,pathlib,subprocess,sys,time
 r=pathlib.Path(os.environ["SANDBOX"])
 (r/("test-pid-"+str(os.getpid()))).write_text(str(os.getsid(0)))
 (r/"events").open("a").write("native\\n")
-if os.environ.get("FAULT") == "open": sys.exit(8)
+if os.environ.get("FAULT") in ("open","rollback"): sys.exit(8)
 if os.environ.get("FAULT") in ("unready","foreign"):
     (r/"waiting").touch()
     child = subprocess.Popen([sys.executable,"-c","import time;time.sleep(50)"],preexec_fn=os.setpgrp)
@@ -165,7 +169,8 @@ time.sleep(60)
         p = self.src / "macos/installer.py"
         if p.is_file():
             p.write_text(p.read_text().replace('Path("/Applications', 'Path("' + str(self.apps))
-                         .replace('PORT = 7555', 'PORT = ' + str(self.port)).replace('timeout=120', 'timeout=3')
+                         .replace('PORT = 7555', 'PORT = ' + str(self.port)).replace('deadline = time.monotonic() + timeout',
+                             'deadline = time.monotonic() + (3 if (native and os.environ.get("FAULT") in ("unready","foreign")) or os.environ.get("FAULT") == "wrong-ui" else 20)')
                          .replace('"/usr/bin/pgrep"', repr(str(self.bin / "pgrep")))
                          .replace('"/usr/bin/codesign"', repr(str(self.bin / "codesign"))))
         self.git("-C", self.src, "add", ".")
@@ -295,6 +300,7 @@ def patch_ui(text):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         project = Path(self.pointer.read_text().strip())
         self.assertNotEqual(project, self.old)
+        self.assertEqual(list(self.home.glob("*.release.*")), [project])
         prefix = subprocess.check_output([project / ".venv/bin/python", "-c", "import sys; print(sys.prefix)"], text=True)
         self.assertEqual(Path(prefix.strip()), project / ".venv")
         self.assertEqual((project / "videocontext_settings.json").read_text(), self.settings)
@@ -341,6 +347,44 @@ def patch_ui(text):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(self.pointer.read_text(), str(self.old) + "\n")
         self.assertEqual(sha(self.app / BIN), sha(self.root / "native"))
+
+    def check_release_cleanup(self, entry, fault, answer):
+        r = self.run_entry(entry, answer, fault)
+        self.assertNotEqual(r.returncode, 0)
+        self.previous()
+        self.assertEqual(list(self.home.glob("*.release.*")), [])
+        self.assertFalse((self.home / "VideoContext-Engine-Apple-Silicon").exists())
+
+    def test_updater_prepare_cleanup(self):
+        self.check_release_cleanup("scripts/install_video_context_engine.command", "prepare", "STOP\nn\n")
+
+    def test_updater_launch_cleanup(self):
+        self.check_release_cleanup("scripts/install_video_context_engine.command", "open", "STOP\nn\n")
+
+    def test_zip_launch_cleanup(self):
+        self.check_release_cleanup("scripts/install_vce_clean.command", "open", "CLEAN\n")
+
+    def test_uncertain_rollback_keeps_release(self):
+        r = self.run_entry("scripts/install_video_context_engine.command", "STOP\nn\n", "rollback")
+        self.assertNotEqual(r.returncode, 0)
+        candidate, = self.home.glob("*.release.*")
+        backup = Path((candidate / ".vce-install-recovery").read_text().strip())
+        self.assertEqual((backup / "previous.app" / BIN).read_text(), "previous app")
+        self.assertEqual(self.pointer.read_text(), str(self.old) + "\n")
+        self.assertTrue((candidate / ".venv/bin/python").is_file())
+
+    def test_optional_desktop_failure_after_commit(self):
+        alias = self.home / "Desktop/VideoContext Engine"
+        write(alias, "existing alias")
+        write(self.bin / "osascript", '#!/bin/bash\necho "$SANDBOX/Applications/VideoContext Engine.app"\n')
+        write(self.bin / "mktemp", '#!/bin/bash\n[[ "$*" != *".vce-alias."* ]] || exit 78\nexec /usr/bin/mktemp "$@"\n')
+        r = self.run_entry("scripts/install_video_context_engine.command", "STOP\nn\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Не удалось обновить ярлык", r.stderr)
+        self.assertEqual(alias.read_text(), "existing alias")
+        active = Path(self.pointer.read_text().strip())
+        self.assertTrue(active.is_dir())
+        self.assertNotEqual(active, self.old)
 
     def test_update(self): self.check_success(False)
     def test_zip(self): self.check_success(True)

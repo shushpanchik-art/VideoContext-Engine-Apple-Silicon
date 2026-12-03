@@ -19,18 +19,12 @@ fi
 echo "Проект: $old. При обновлении новая версия будет подготовлена рядом."
 read -r -p 'Закройте приложение и остановите сервер. Введите STOP для установки: ' answer </dev/tty
 [[ "$answer" == STOP ]] || { echo "Установка отменена."; exit 3; }
-if [[ -e "$target" || "$target" != "$old" ]]; then
-  project="$(mktemp -d "${target%/}.release.XXXXXX")"
-else
-  mkdir "$target"
-  project="$target"
-fi
-# The checkout and venv stay at their final absolute path, even on updates.
-echo "Каталог новой установки: $project"
-trap 'rm -rf "$project"' EXIT
-git clone --branch main --single-branch --no-checkout "$repo" "$project"
-revision="$(git -C "$project" rev-parse refs/remotes/origin/main)"
-git -C "$project" checkout --detach "$revision"
+# This checkout contains source only. The common ZIP/update step owns the
+# final project directory and creates its venv there.
+checkout="$(mktemp -d "${TMPDIR:-/tmp}/vce-checkout.XXXXXX")"
+trap 'rm -rf "$checkout"' EXIT
+git clone --branch main --single-branch --no-checkout "$repo" "$checkout"
+revision="$(git -C "$checkout" rev-parse refs/remotes/origin/main)"
+git -C "$checkout" checkout --detach "$revision"
 echo "Ревизия: $revision"
-trap - EXIT
-exec bash "$project/scripts/install_vce_clean.command" --checkout "$old"
+bash "$checkout/scripts/install_vce_clean.command" --checkout "$old" "$target"

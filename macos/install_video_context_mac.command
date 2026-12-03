@@ -103,27 +103,28 @@ if [[ -f "$DESKTOP_ALIAS" && ! -L "$DESKTOP_ALIAS" ]]; then
     var url = $.NSURL.URLByResolvingAliasFileAtURLOptionsError($.NSURL.fileURLWithPath(args[0]), 768, null);
     return url.isNil() ? "" : ObjC.unwrap(url.path);
   }' "$DESKTOP_ALIAS" 2>/dev/null || true)"
-  if [[ "$resolves_to" == "$APP_TARGET" ]]; then alias_stat="$(stat -f '%d:%i:%m' "$DESKTOP_ALIAS")"; fi
+  if [[ "$resolves_to" == "$APP_TARGET" ]]; then alias_stat="$(stat -f '%d:%i:%m' "$DESKTOP_ALIAS")" || alias_stat=""; fi
 fi
 "$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/macos/installer.py" activate "$PROJECT_DIR" "$APP_STAGED" "$mode"
-if [[ -n "$alias_stat" && "$(stat -f '%d:%i:%m' "$DESKTOP_ALIAS" 2>/dev/null)" == "$alias_stat" ]]; then
-  # Put the replacement on the same volume as the Desktop.
-  alias_tmp="$(mktemp -d "$HOME/Desktop/.vce-alias.XXXXXX")"
-  if ! ln -s "$APP_TARGET" "$alias_tmp/link" || ! mv -f "$alias_tmp/link" "$DESKTOP_ALIAS"; then
-    echo "Проверьте ярлык на рабочем столе. Приложение установлено в Программы." >&2
+update_desktop_link() {
+  if [[ -n "$alias_stat" && "$(stat -f '%d:%i:%m' "$DESKTOP_ALIAS" 2>/dev/null)" == "$alias_stat" ]]; then
+    # Put the replacement on the same volume as the Desktop.
+    alias_tmp="$(mktemp -d "$HOME/Desktop/.vce-alias.XXXXXX")" || return 1
+    if ! ln -s "$APP_TARGET" "$alias_tmp/link" || ! mv -f "$alias_tmp/link" "$DESKTOP_ALIAS"; then
+      echo "Проверьте ярлык на рабочем столе. Приложение установлено в Программы." >&2
+    fi
+    rm -rf "$alias_tmp" || return 1
   fi
-  rm -rf "$alias_tmp"
-fi
-if [[ "$mode" == clean ]]; then exit 0; fi
+  if [[ "$mode" == clean ]]; then return 0; fi
 
-printf '\n[4/4] Создание ярлыка на рабочем столе…\n'
-# An existing Finder alias to the fixed bundle path remains valid. Preserve
-# anything else the user already has under either desktop name.
-if [[ -e "$DESKTOP_ALIAS" || -L "$DESKTOP_ALIAS" || -e "$DESKTOP_LINK" || -L "$DESKTOP_LINK" ]]; then
-  exit 0
-fi
-# A Finder bookmark can write FinderInfo to the signed bundle. A symlink
-# follows the stable Applications path without modifying the signed files.
-/bin/ln -s "$APP_TARGET" "$DESKTOP_LINK" || echo "Приложение доступно из Программ."
-
+  printf '\n[4/4] Создание ярлыка на рабочем столе…\n'
+  # Preserve other existing items under either desktop name.
+  if [[ -e "$DESKTOP_ALIAS" || -L "$DESKTOP_ALIAS" || -e "$DESKTOP_LINK" || -L "$DESKTOP_LINK" ]]; then
+    return 0
+  fi
+  # A Finder bookmark can write FinderInfo to the signed bundle. A symlink
+  # follows the stable Applications path without modifying the signed files.
+  /bin/ln -s "$APP_TARGET" "$DESKTOP_LINK" || echo "Приложение доступно из Программ."
+}
+update_desktop_link || echo "Не удалось обновить ярлык. Приложение установлено в Программы." >&2
 printf '\nГотово. Проект: %s\nПриложение: %s\n' "$PROJECT_DIR" "$APP_TARGET"
