@@ -78,7 +78,7 @@ class InstallerTests(unittest.TestCase):
         shutil.copytree(ROOT / "macos" / APP, self.src / "macos" / APP)
         # The lightweight child serves the candidate's real patched HTML. No imports from VCE.
         self.http = self.root / "serve.py"
-        write(self.http, """import http.server,os,pathlib
+        write(self.http, """import http.server,os,pathlib,subprocess
 root=pathlib.Path(os.environ["SANDBOX"])
 (root/("test-pid-"+str(os.getpid()))).write_text(str(os.getsid(0)))
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -88,7 +88,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = (pathlib.Path(os.environ['VCE_PROJECT_DIR'])/'videocontext_web_ui.html').read_bytes()
         self.wfile.write(b"other UI" if os.environ.get("FAULT") == "wrong-ui" else body)
     def log_message(self,*args): pass
-http.server.HTTPServer(('127.0.0.1',int(os.environ['TEST_PORT'])),Handler).serve_forever()
+server = http.server.HTTPServer(('127.0.0.1',int(os.environ['TEST_PORT'])),Handler)
+probe = subprocess.run(["/usr/sbin/lsof","-nP","-t","-iTCP:"+os.environ["TEST_PORT"],"-sTCP:LISTEN"],capture_output=True,text=True)
+with (root/"listener.log").open("a") as log:
+    print("pid",os.getpid(),"ppid",os.getppid(),"sid",os.getsid(0),"lsof",probe.returncode,probe.stdout.strip(),file=log)
+server.serve_forever()
 """)
         for name in ("uname", "codesign", "xattr", "pgrep", "lsof", "xcode-select", "brew", "sudo",
                      "open", "osascript", "xcrun", "curl", "python3.11"):
@@ -212,8 +216,12 @@ time.sleep(60)
                     'import pathlib,time,os; p=pathlib.Path(os.environ["SANDBOX"]); '
                     'exec("while not (p/\'waiting\').exists(): time.sleep(.02)"); '
                     'exec((p/"serve.py").read_text())'], env={**self.env, "VCE_PROJECT_DIR": str(self.old)})
-        return subprocess.run(["bash", path], input=answers, text=True, capture_output=True, timeout=45,
+        result = subprocess.run(["bash", path], input=answers, text=True, capture_output=True, timeout=45,
                               env={**self.env, "FAULT": fault, "VCE_PROJECT_DIR": str(self.old)})
+
+        if (self.root / "listener.log").is_file():
+            result.stderr += (self.root / "listener.log").read_text()
+        return result
 
     def previous(self):
         self.assertTrue(self.pointer.is_file(), "old project_path disappeared")

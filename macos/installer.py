@@ -121,7 +121,7 @@ def verify(process, project, native, check, timeout=120):
             finally:
                 conn.close()
         time.sleep(.2)
-    raise RuntimeError("Новый локальный процесс не подтвердил готовность /ui.")
+    raise RuntimeError(f"Новый процесс {process.pid} не подтвердил готовность /ui. PID слушателей: {sorted(listener())}")
 
 
 def stop_session(process):
