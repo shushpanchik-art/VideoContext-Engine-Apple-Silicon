@@ -2,28 +2,21 @@
 set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-if [[ -n "${VCE_PROJECT_DIR:-}" ]]; then
-  PROJECT_DIR="$(cd "$VCE_PROJECT_DIR" && pwd)"
-elif [[ -f "$HOME/VideoContext-Engine/VideoContextEngine_v3.19.py" ]]; then
-  PROJECT_DIR="$HOME/VideoContext-Engine"
-elif [[ -f "$HOME/Downloads/VideoContext-Engine/VideoContextEngine_v3.19.py" ]]; then
-  PROJECT_DIR="$HOME/Downloads/VideoContext-Engine"
-else
-  PROJECT_DIR="$HOME/VideoContext-Engine"
+project_pointer="$HOME/Library/Application Support/VideoContext Engine/project_path"
+PROJECT_DIR="${VCE_PROJECT_DIR:-$REPO_ROOT}"
+if [[ -z "${VCE_PROJECT_DIR:-}" && ! -x "$PROJECT_DIR/.venv/bin/python" ]]; then
+  if [[ -f "$project_pointer" ]]; then IFS= read -r PROJECT_DIR < "$project_pointer" || [[ -n "$PROJECT_DIR" ]]
+  elif [[ -d "$HOME/VideoContext-Engine" ]]; then PROJECT_DIR="$HOME/VideoContext-Engine"
+  else PROJECT_DIR="$HOME/Downloads/VideoContext-Engine"; fi
 fi
-APP_SOURCE="$REPO_ROOT/macos/VideoContext Engine.app"
+PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd -P)"
+APP_SOURCE="$PROJECT_DIR/macos/VideoContext Engine.app"
 APP_TARGET="/Applications/VideoContext Engine.app"
 DESKTOP_ALIAS="$HOME/Desktop/VideoContext Engine"
 DESKTOP_LINK="$HOME/Desktop/VideoContext Engine.app"
-APP_STAGING_ROOT="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/vce-app-build.XXXXXX")"
-APP_STAGED="$APP_STAGING_ROOT/VideoContext Engine.app"
-/usr/bin/ditto "$APP_SOURCE" "$APP_STAGED"
-trap '/bin/rm -rf "$APP_STAGING_ROOT"' EXIT
-STATUS_SOURCE="$APP_STAGED/Contents/Resources/VideoContextStatusBar.swift"
-APP_ICON="$APP_STAGED/Contents/Resources/VideoContextEngine.icns"
 ICON_SOURCE="$HOME/Downloads/VideoContext_UI_Weighted_Progress_v4/favicon.png"
 
-fail() { echo "ОШИБКА: $*"; echo "Проверьте сообщение выше. Нажмите Enter для закрытия."; read -r || true; exit 1; }
+fail() { echo "ОШИБКА: $*"; exit 1; }
 
 [[ -d "$PROJECT_DIR" ]] || fail "Не найдена папка проекта $PROJECT_DIR"
 [[ -x "$PROJECT_DIR/.venv/bin/python" ]] || fail "Не найден .venv/bin/python. Сначала восстановите виртуальное окружение проекта."
@@ -31,24 +24,31 @@ fail() { echo "ОШИБКА: $*"; echo "Проверьте сообщение в
 [[ -f "$PROJECT_DIR/videocontext_web_ui.html" ]] || fail "Не найден videocontext_web_ui.html. Сначала установите пакет пакетного интерфейса."
 [[ -f "$PROJECT_DIR/patches/patch_vce_stop_and_mps.py" ]] || fail "Не найден patcher: patches/patch_vce_stop_and_mps.py."
 [[ -d "$APP_SOURCE/Contents" ]] || fail "Не найден комплект VideoContext Engine.app внутри папки проекта."
-[[ -f "$STATUS_SOURCE" ]] || fail "Не найден исходник значка меню macOS: $STATUS_SOURCE. Обнови пакет патчей."
+[[ -f "$APP_SOURCE/Contents/Resources/VideoContextStatusBar.swift" ]] || fail "Не найден исходник значка меню macOS в $APP_SOURCE. Обнови пакет патчей."
 command -v xcrun >/dev/null 2>&1 || fail "Не найден xcrun/swiftc. Установи Xcode Command Line Tools: xcode-select --install."
 
 echo "Важно: перед установкой закончи анализ, закрой VideoContext Engine.app и останови старый сервер (Ctrl+C в его Terminal-окне)."
 echo "После обновления новый сервер будет запускаться из приложения без Terminal; журнал: ~/Library/Logs/VideoContext Engine/server.log."
-if [[ "${VCE_CLEAN_INSTALL:-0}" != 1 ]]; then
+mode=direct
+if [[ "$#" == 2 && "$1" == --prepared && ( "$2" == clean || "$2" == update ) ]]; then
+  mode="$2"
+else
   read -r -p "Если сервер остановлен, введи STOP для продолжения: " STOP_CONFIRM </dev/tty
   if [[ "$STOP_CONFIRM" != "STOP" ]]; then
     echo "Установка отменена. Никакие файлы не менялись."
-    exit 0
+    exit 3
   fi
 fi
 if /usr/sbin/lsof -nP -iTCP:7555 -sTCP:LISTEN >/dev/null 2>&1; then
   fail "Порт 7555 ещё занят. Дождитесь окончания анализа и остановите сервер, чтобы не оборвать задачу."
 fi
 
-printf '\n[1/4] Исправление Whisper/MPS и добавление кнопки остановки…\n'
-"$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/patches/patch_vce_stop_and_mps.py" || fail "Патч не прошёл проверку. Приложение не устанавливалось."
+APP_STAGING_ROOT="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/vce-app-build.XXXXXX")"
+APP_STAGED="$APP_STAGING_ROOT/VideoContext Engine.app"
+trap '/bin/rm -rf "$APP_STAGING_ROOT"' EXIT
+/usr/bin/ditto "$APP_SOURCE" "$APP_STAGED"
+STATUS_SOURCE="$APP_STAGED/Contents/Resources/VideoContextStatusBar.swift"
+APP_ICON="$APP_STAGED/Contents/Resources/VideoContextEngine.icns"
 
 printf '\n[2/4] Сохранение фирменной иконки и сборка значка меню…\n'
 if [[ ! -f "$APP_ICON" && -n "${VCE_PREVIOUS_APP_ICON:-}" && -f "$VCE_PREVIOUS_APP_ICON" ]]; then
@@ -61,8 +61,9 @@ if [[ ! -f "$APP_ICON" && -f "$APP_TARGET/Contents/Resources/VideoContextEngine.
 fi
 
 # If there is no installed ICNS yet, build one from the old project favicon when available.
-if [[ "${VCE_CLEAN_INSTALL:-0}" != 1 && ! -f "$APP_ICON" && -f "$ICON_SOURCE" ]]; then
-  ICON_TMP="$(/usr/bin/mktemp -d)"
+if [[ "$mode" != clean && ! -f "$APP_ICON" && -f "$ICON_SOURCE" ]]; then
+  ICON_TMP="$APP_STAGING_ROOT/icon"
+  mkdir "$ICON_TMP"
   ICONSET="$ICON_TMP/VideoContextEngine.iconset"
   /bin/mkdir -p "$ICONSET"
   /usr/bin/sips -z 16 16 "$ICON_SOURCE" --out "$ICONSET/icon_16x16.png" >/dev/null
@@ -89,52 +90,40 @@ if [[ -f "$APP_ICON" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile VideoContextEngine" "$APP_STAGED/Contents/Info.plist"
 fi
 
-printf '\n[3/4] Установка приложения в /Applications…\n'
-STAMP="$(date +%Y%m%d_%H%M%S)"
-if [[ -e "$APP_TARGET" ]]; then
-  echo "Старая копия найдена; сохраняю её как: $APP_TARGET.backup.$STAMP"
-  sudo /bin/mv "$APP_TARGET" "$APP_TARGET.backup.$STAMP" || fail "Не удалось сохранить старую копию приложения."
+chmod 755 "$STATUS_BINARY" "$APP_STAGED/Contents/Resources/start_server.command"
+/usr/bin/xattr -cr "$APP_STAGED"
+/usr/bin/codesign --force --deep --sign - "$APP_STAGED"
+/usr/bin/codesign --verify --deep --strict "$APP_STAGED"
+# A Finder alias follows an inode when the old bundle moves into backup.
+# Record only an existing alias to this exact app; leave all other items alone.
+alias_stat=""
+if [[ -f "$DESKTOP_ALIAS" && ! -L "$DESKTOP_ALIAS" ]]; then
+  resolves_to="$(/usr/bin/osascript -l JavaScript -e 'function run(args) {
+    ObjC.import("Foundation");
+    var url = $.NSURL.URLByResolvingAliasFileAtURLOptionsError($.NSURL.fileURLWithPath(args[0]), 768, null);
+    return url.isNil() ? "" : ObjC.unwrap(url.path);
+  }' "$DESKTOP_ALIAS" 2>/dev/null || true)"
+  if [[ "$resolves_to" == "$APP_TARGET" ]]; then alias_stat="$(stat -f '%d:%i:%m' "$DESKTOP_ALIAS")"; fi
 fi
-sudo /bin/mkdir -p /Applications || fail "Нет разрешения создать /Applications."
-sudo /usr/bin/ditto "$APP_STAGED" "$APP_TARGET" || fail "Не удалось скопировать приложение в /Applications."
-sudo /bin/chmod 755 "$APP_TARGET/Contents/MacOS/VideoContextStatusBar" "$APP_TARGET/Contents/Resources/start_server.command" || fail "Не удалось выставить права запуска."
-APP_SUPPORT_DIR="$HOME/Library/Application Support/VideoContext Engine"
-mkdir -p "$APP_SUPPORT_DIR"
-echo "$PROJECT_DIR" > "$APP_SUPPORT_DIR/project_path"
-chmod 600 "$APP_SUPPORT_DIR/project_path"
-sudo /usr/bin/xattr -cr "$APP_TARGET" || fail "Не удалось очистить метаданные приложения перед подписью."
-sudo /usr/bin/codesign --force --deep --sign - "$APP_TARGET" || fail "Не удалось подписать установленное приложение."
-LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-/usr/bin/env "$LSREGISTER" -f "$APP_TARGET" >/dev/null 2>&1 || true
-
-if [[ "${VCE_CLEAN_INSTALL:-0}" == 1 ]]; then
-  echo "Приложение установлено: $APP_TARGET"
-  exit 0
+"$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/macos/installer.py" activate "$PROJECT_DIR" "$APP_STAGED" "$mode"
+if [[ -n "$alias_stat" && "$(stat -f '%d:%i:%m' "$DESKTOP_ALIAS" 2>/dev/null)" == "$alias_stat" ]]; then
+  # Put the replacement on the same volume as the Desktop.
+  alias_tmp="$(mktemp -d "$HOME/Desktop/.vce-alias.XXXXXX")"
+  if ! ln -s "$APP_TARGET" "$alias_tmp/link" || ! mv -f "$alias_tmp/link" "$DESKTOP_ALIAS"; then
+    echo "Проверьте ярлык на рабочем столе. Приложение установлено в Программы." >&2
+  fi
+  rm -rf "$alias_tmp"
 fi
+if [[ "$mode" == clean ]]; then exit 0; fi
 
 printf '\n[4/4] Создание ярлыка на рабочем столе…\n'
-# Remove an older alias or symlink with this name only; do not touch the project.
-if [[ -e "$DESKTOP_ALIAS" || -L "$DESKTOP_ALIAS" ]]; then
-  if [[ ! -d "$DESKTOP_ALIAS" || -L "$DESKTOP_ALIAS" ]]; then
-    /bin/rm -f "$DESKTOP_ALIAS"
-  fi
+# An existing Finder alias to the fixed bundle path remains valid. Preserve
+# anything else the user already has under either desktop name.
+if [[ -e "$DESKTOP_ALIAS" || -L "$DESKTOP_ALIAS" || -e "$DESKTOP_LINK" || -L "$DESKTOP_LINK" ]]; then
+  exit 0
 fi
-if [[ -L "$DESKTOP_LINK" ]]; then
-  /bin/rm -f "$DESKTOP_LINK"
-fi
-if ! /usr/bin/osascript <<'APPLESCRIPT'
-set homePath to system attribute "HOME"
-set appAlias to (POSIX file "/Applications/VideoContext Engine.app") as alias
-set desktopFolder to (POSIX file (homePath & "/Desktop")) as alias
-tell application "Finder"
-    make new alias file at desktopFolder to appAlias with properties {name:"VideoContext Engine"}
-end tell
-APPLESCRIPT
-then
-  echo "Finder не смог создать системный alias; создаю функциональную ссылку на приложение вместо него."
-  /bin/ln -s "/Applications/VideoContext Engine.app" "$DESKTOP_LINK"
-fi
+# A Finder bookmark can write FinderInfo to the signed bundle. A symlink
+# follows the stable Applications path without modifying the signed files.
+/bin/ln -s "$APP_TARGET" "$DESKTOP_LINK" || echo "Приложение доступно из Программ."
 
-printf '\nГОТОВО.\nПриложение: /Applications/VideoContext Engine.app\nЗначок меню: панель меню macOS рядом с системными значками\nЯрлык: рабочий стол → VideoContext Engine\nИнтерфейс: http://127.0.0.1:7555/ui\n\nЗначок меню откроется автоматически; сервер запускается без отдельного окна Terminal и продолжает работать после закрытия приложения.\nНажмите Enter для закрытия этого установщика.\n'
-read -r || true
-/usr/bin/open "$APP_TARGET" || true
+printf '\nГотово. Проект: %s\nПриложение: %s\n' "$PROJECT_DIR" "$APP_TARGET"
