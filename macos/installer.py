@@ -4,6 +4,7 @@ import fcntl
 import http.client
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -22,6 +23,7 @@ ENGINE = "VideoContextEngine_v3.19.py"
 UI = "videocontext_web_ui.html"
 BUNDLE = "patches/vce-recognition-languages-patcher.tar.gz"
 OVERLAY = ".vce-language-overlay.tar.gz"
+RECOVERY = ".vce-install-recovery"
 PORT = 7555
 
 
@@ -218,26 +220,55 @@ def restore_bundle(previous):
 
 
 @contextlib.contextmanager
-def pending_changes(project, mode, backup):
-    marker = project / ".vce-install-recovery" if mode != "direct" else None
-    if marker:
-        with marker.open("x") as file:
-            print(backup, file=file)
+def pending_changes(project, backup, scratch):
+    marker = project / RECOVERY
+    recovery = POINTER.parent / RECOVERY
+    previous_pointer = scratch / "previous-project_path"
+    if POINTER.is_file():
+        shutil.copy2(POINTER, previous_pointer)
+    with marker.open("x") as file:
+        print(backup, file=file)
+    try:
+        fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w") as file:
+                json.dump({"project": str(project), "application": str(APP), "application_stage": str(backup),
+                           "scratch": str(scratch), "project_path": str(POINTER),
+                           "previous_project_path": str(previous_pointer) if previous_pointer.is_file() else None}, file)
+                file.flush()
+                os.fsync(file.fileno())
+        except BaseException:
+            recovery.unlink()
+            raise
+    except BaseException:
+        marker.unlink()
+        raise
+
+    def clear():
+        marker.unlink()
+        recovery.unlink()
+
     undo = contextlib.ExitStack()
     try:
         yield undo
-    except BaseException as failure:
-        undo.close()  # If a restore fails, the marker must survive.
-        if marker and not isinstance(failure, RecoveryError):
-            marker.unlink()
+    except RecoveryError:
+        # A live candidate may still use the installed bundle, project or probe.
+        # Keep their paths stable along with all inputs needed to restore them.
+        undo.pop_all()
+        raise
+    except BaseException:
+        try:
+            undo.close()
+            clear()
+        except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+            raise RecoveryError(f"Откат не завершён. Отметка восстановления: {recovery}") from error
         raise
     else:
         undo.pop_all()
-        if marker:
-            try:
-                marker.unlink()
-            except OSError as error:
-                print(f"Установлено. Сохранена отметка восстановления: {error}", file=sys.stderr)
+        try:
+            clear()
+        except OSError as error:
+            print(f"Установлено. Сохранена отметка восстановления: {error}", file=sys.stderr)
 
 
 def activate(project, signed, mode):
@@ -249,8 +280,20 @@ def activate(project, signed, mode):
         lock = os.open(POINTER.parent, os.O_RDONLY)
         rollback.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with tempfile.TemporaryDirectory() as tmp:
-            activate_locked(project, signed, mode, Path(tmp))
+        recovery = POINTER.parent / RECOVERY
+        if os.path.lexists(recovery):
+            raise RecoveryError(f"Сначала завершите восстановление: {recovery}")
+        scratch = Path(tempfile.mkdtemp(prefix=".vce-install-state.", dir=POINTER.parent))
+        try:
+            activate_locked(project, signed, mode, scratch)
+        finally:
+            if os.path.lexists(recovery):
+                print(f"Отметка восстановления: {recovery}", file=sys.stderr)
+            else:
+                try:
+                    shutil.rmtree(scratch)
+                except OSError as error:
+                    print(f"Не удалось убрать служебную папку: {error}", file=sys.stderr)
 
 
 def activate_locked(project, signed, mode, scratch):
@@ -288,13 +331,17 @@ def activate_locked(project, signed, mode, scratch):
             privileged("/usr/bin/ditto", signed, incoming)
             privileged("/usr/bin/codesign", "--verify", "--strict", "--deep", incoming)
             check()
-            with pending_changes(project, mode, stage) as undo:
+            with pending_changes(project, stage, scratch) as undo:
+                # The shell owns its build directory and may remove it on exit.
+                # Run probes from a stable copy owned by this transaction.
+                probe_bundle = scratch / signed.name
+                shutil.copytree(signed, probe_bundle, symlinks=True)
                 timing = Path((scratch / "timing-path").read_text())
                 if (scratch / timing.name).exists() and not timing.is_relative_to((project / ".venv").resolve()):
                     raise ValueError(f"Whisper для исправления находится вне venv проекта: {timing}")
                 if mode == "direct":
                     view, env = probe_direct_project(project, scratch, timing)
-                    probe_launcher(signed, view, env, check)
+                    probe_launcher(probe_bundle, view, env, check)
                     require_stopped()
                 for dest in (project / ENGINE, project / UI, timing):
                     staged = scratch / dest.name
@@ -305,7 +352,7 @@ def activate_locked(project, signed, mode, scratch):
                         replace_file(staged, dest)
                         undo.callback(replace_file, backup, dest)
                 if mode != "direct":
-                    probe_launcher(signed, project, os.environ, check)
+                    probe_launcher(probe_bundle, project, os.environ, check)
                     require_stopped()
                 if APP.exists():
                     if POINTER.is_file():
@@ -316,18 +363,26 @@ def activate_locked(project, signed, mode, scratch):
                 privileged("/bin/mv", incoming, APP)
                 undo.callback(privileged, "/bin/mv", APP, incoming)
                 child = start([APP / "Contents/MacOS/VideoContextStatusBar", "--verify-install"], project)
+                stopped = False
                 try:
                     verify(child, project, True, check)
                     if mode == "clean":
                         stop_session(child)
+                        stopped = True
                     next_pointer = scratch / "project_path"
                     next_pointer.write_text(str(project) + "\n")
                     next_pointer.chmod(0o600)
                     check()
                     replace_file(next_pointer, POINTER)
-                except BaseException:
-                    stop_session(child)
+                except RecoveryError:
                     raise
+                except BaseException:
+                    if not stopped:
+                        stop_session(child)
+                    raise
+        except RecoveryError:
+            keep_backup = True
+            raise
         finally:
             # Never discard a previous bundle if a rollback move itself failed.
             if not keep_backup:

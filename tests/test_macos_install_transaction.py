@@ -81,6 +81,8 @@ class InstallerTests(unittest.TestCase):
         write(self.http, """import http.server,os,pathlib,socketserver,subprocess
 root=pathlib.Path(os.environ["SANDBOX"])
 (root/("test-pid-"+str(os.getpid()))).write_text(str(os.getsid(0)))
+if os.environ.get("FAULT") == "probe-ps":
+    (root/"probe-live").touch()
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -144,17 +146,19 @@ r=pathlib.Path(os.environ["SANDBOX"])
 (r/("test-pid-"+str(os.getpid()))).write_text(str(os.getsid(0)))
 (r/"events").open("a").write("native\\n")
 if os.environ.get("FAULT") in ("open","rollback"): sys.exit(8)
-if os.environ.get("FAULT") in ("unready","foreign"):
+if os.environ.get("FAULT") in ("unready","foreign","recovery-ps"):
     (r/"waiting").touch()
     child = subprocess.Popen([sys.executable,"-c","import time;time.sleep(50)"],preexec_fn=os.setpgrp)
     (r/"owned-child").write_text(str(child.pid))
+    (r/("test-pid-"+str(child.pid))).write_text(str(os.getsid(0)))
 else:
     subprocess.Popen([sys.executable,str(r/"serve.py")],preexec_fn=os.setpgrp)
 time.sleep(60)
 """)
         self.bin.mkdir(exist_ok=True)
         write(self.src / "macos" / APP / "Contents/Resources/start_server.command",
-              '#!/bin/bash\nexec "' + sys.executable + '" "$SANDBOX/serve.py"\n')
+              '#!/bin/bash\nprintf "%s\\n" "$0" > "$SANDBOX/probe-launcher"\nexec "' +
+              sys.executable + '" "$SANDBOX/serve.py"\n')
         patched = ["scripts/install_video_context_engine.command", "scripts/install_vce_clean.command",
                    "macos/install_video_context_mac.command"]
         for file in patched:
@@ -170,7 +174,15 @@ time.sleep(60)
         if p.is_file():
             p.write_text(p.read_text().replace('Path("/Applications', 'Path("' + str(self.apps))
                          .replace('PORT = 7555', 'PORT = ' + str(self.port)).replace('deadline = time.monotonic() + timeout',
-                             'deadline = time.monotonic() + (3 if (native and os.environ.get("FAULT") in ("unready","foreign")) or os.environ.get("FAULT") == "wrong-ui" else 20)')
+                             'deadline = time.monotonic() + (3 if (native and os.environ.get("FAULT") in ("unready","foreign","recovery-ps")) or os.environ.get("FAULT") == "wrong-ui" else 20)')
+                         .replace('def output(*args):\n', '''def output(*args):
+    if args == ("/bin/ps", "-axo", "pid="):
+        root = Path(os.environ["SANDBOX"])
+        fault = os.environ.get("FAULT")
+        if (fault == "recovery-ps" and (root / "waiting").exists() or
+                fault == "probe-ps" and (root / "probe-live").exists()):
+            raise PermissionError("isolated recovery-only ps fault")
+''')
                          .replace('"/usr/bin/pgrep"', repr(str(self.bin / "pgrep")))
                          .replace('"/usr/bin/codesign"', repr(str(self.bin / "codesign"))))
         self.git("-C", self.src, "add", ".")
@@ -264,6 +276,8 @@ time.sleep(60)
         if fault in ("unready", "foreign"):
             with self.assertRaises(ProcessLookupError):
                 os.kill(int((self.root / "owned-child").read_text()), 0)
+            self.assertFalse((self.pointer.parent / ".vce-install-recovery").exists())
+            self.assertEqual(list(self.pointer.parent.glob(".vce-install-state.*")), [])
         if fault == "foreign":
             self.assertIsNone(self.foreign.poll())
             self.assertTrue((self.root / "waiting").exists())
@@ -354,6 +368,8 @@ def patch_ui(text):
         self.previous()
         self.assertEqual(list(self.home.glob("*.release.*")), [])
         self.assertFalse((self.home / "VideoContext-Engine-Apple-Silicon").exists())
+        self.assertFalse((self.pointer.parent / ".vce-install-recovery").exists())
+        self.assertEqual(list(self.pointer.parent.glob(".vce-install-state.*")), [])
 
     def test_updater_prepare_cleanup(self):
         self.check_release_cleanup("scripts/install_video_context_engine.command", "prepare", "STOP\nn\n")
@@ -372,6 +388,67 @@ def patch_ui(text):
         self.assertEqual((backup / "previous.app" / BIN).read_text(), "previous app")
         self.assertEqual(self.pointer.read_text(), str(self.old) + "\n")
         self.assertTrue((candidate / ".venv/bin/python").is_file())
+
+    def check_uncertain_stop(self, entry, answer, *, first=False, probe=False):
+        if first:
+            self.pointer.unlink()
+            shutil.rmtree(self.app)
+        else:
+            previous_pointer = self.pointer.read_bytes()
+        r = self.run_entry(entry, answer, "probe-ps" if probe else "recovery-ps")
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("isolated recovery-only ps fault", r.stderr)
+        self.assertIn("RecoveryError", r.stderr)
+        record = self.pointer.parent / ".vce-install-recovery"
+        self.assertTrue(record.is_file(), "uncertain stop must retain a recovery record")
+        recovery = json.loads(record.read_bytes())
+        project = Path(recovery["project"])
+        stage = Path(recovery["application_stage"])
+        scratch = Path(recovery["scratch"])
+        self.assertEqual(Path((project / ".vce-install-recovery").read_text().strip()), stage)
+        self.assertTrue((project / ".venv/bin/python").is_file())
+        self.assertTrue(stage.is_dir())
+        self.assertEqual(scratch.parent, self.pointer.parent)
+        probe_launcher = Path((self.root / "probe-launcher").read_text().strip())
+        self.assertTrue(probe_launcher.is_relative_to(scratch))
+        self.assertTrue(probe_launcher.is_file())
+        self.assertEqual(list(self.root.glob("vce-app-build.*")), [])
+        self.assertEqual(list(self.root.glob("vce-checkout.*")), [])
+        if first:
+            self.assertFalse(self.pointer.exists())
+            self.assertIsNone(recovery["previous_project_path"])
+            self.assertFalse((stage / "previous.app").exists())
+        else:
+            self.assertEqual(self.pointer.read_bytes(), previous_pointer)
+            self.assertEqual(Path(recovery["previous_project_path"]).read_bytes(), previous_pointer)
+            prior_bundle = self.app if probe else stage / "previous.app"
+            self.assertEqual((prior_bundle / BIN).read_text(), "previous app")
+        if probe:
+            self.assertTrue((scratch / "project" / UI).is_file())
+            self.assertTrue((stage / APP / BIN).is_file())
+        else:
+            self.assertEqual(sha(self.app / BIN), sha(self.root / "native"))
+            self.assertEqual((scratch / "timing.py.previous").read_text(), self.before)
+            for name in (ENGINE, UI):
+                if (scratch / name).is_file():
+                    self.assertTrue((scratch / (name + ".previous")).is_file())
+                    self.assertEqual(sha(project / name), sha(scratch / name))
+            self.assertEqual((project / self.relative_timing).read_text(),
+                             self.before.replace("double().cpu()", "cpu().double()"))
+            child = int((self.root / "owned-child").read_text())
+            self.assertEqual(os.getsid(child), int((self.root / f"test-pid-{child}").read_text()))
+
+    def test_uncertain_stop_keeps_upgrade(self):
+        self.check_uncertain_stop("scripts/install_video_context_engine.command", "STOP\nn\n")
+
+    def test_uncertain_stop_keeps_first_zip_install(self):
+        self.check_uncertain_stop("scripts/install_vce_clean.command", "CLEAN\n", first=True)
+
+    def test_uncertain_stop_keeps_direct_install(self):
+        self.check_uncertain_stop("macos/install_video_context_mac.command", "STOP\n")
+
+    def test_uncertain_stop_keeps_direct_probe(self):
+        self.check_uncertain_stop("macos/install_video_context_mac.command", "STOP\n", probe=True)
 
     def test_optional_desktop_failure_after_commit(self):
         alias = self.home / "Desktop/VideoContext Engine"
