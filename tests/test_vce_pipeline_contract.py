@@ -17,6 +17,8 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import re
+from typing import Any, Dict
 import unittest
 from pathlib import Path
 
@@ -44,6 +46,23 @@ class EngineCoreWiringTests(unittest.TestCase):
     def setUpClass(cls):
         cls.source = ENGINE.read_text(encoding="utf-8")
         cls.tree = ast.parse(cls.source)
+
+    def test_parser_and_text_export_keep_the_late_key_points(self):
+        names = {"_text_llm_clip", "_text_llm_extract_json_object",
+                 "_text_llm_parse_json", "format_text_llm_report"}
+        module = ast.Module(body=[node for node in self.tree.body
+                                  if getattr(node, "name", None) in names], type_ignores=[])
+        ns = {"Any": Any, "Dict": Dict, "json": json, "re": re,
+              "setting": lambda name, fallback: SETTINGS.get(name, fallback),
+              "_text_llm_normalize_list": core._text_llm_normalize_list}
+        exec(compile(module, str(ENGINE), "exec"), ns)
+        points = [{"scene_id": n, "time": f"00:{n:02}:00",
+                   "text": f"Уникальный тезис №{n}", "evidence": ["speech"]}
+                  for n in range(1, 26)]
+        result = ns["_text_llm_parse_json"](json.dumps({"executive_summary": "Сводка", "key_points": points}))
+        self.assertEqual(result["key_points"], points)
+        report = ns["format_text_llm_report"](result)
+        self.assertIn("[00:25:00] Уникальный тезис №25", report)
 
     def test_engine_imports_the_core_instead_of_defining_it(self):
         self.assertIn("from vce_core.text_reconcile import", self.source)
@@ -243,9 +262,8 @@ class ReportInvariantTests(unittest.TestCase):
         self.assertFalse(text.endswith(" "), "summary ends with a dangling space")
         self.assertGreater(len(text.split()), 10, "summary collapsed to a stub")
 
-    def test_key_points_are_bounded_by_the_configured_limit(self):
+    def test_topics_are_bounded_by_their_configured_limit(self):
         result = self._run("generic")
-        self.assertLessEqual(len(result["key_points"]), SETTINGS["text_llm_max_key_points"])
         self.assertLessEqual(len(result["topics"]), SETTINGS["text_llm_max_topics"])
 
     def test_profile_switch_does_not_change_structure(self):

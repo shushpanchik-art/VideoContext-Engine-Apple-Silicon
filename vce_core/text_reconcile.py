@@ -387,6 +387,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     # This is only a wording repair in derived analysis; raw segment fields remain unchanged.
     point_records = payload.get("key_points", []) if isinstance(payload.get("key_points"), list) else []
     clean_points: Dict[int, Dict[str, Any]] = {}
+    other_points = []
     seen_by_scene = set()
     for point in point_records:
         if not isinstance(point, dict):
@@ -447,6 +448,8 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             if replacement:
                 text_value = replacement
                 evidence = _get_supported_sources(text_value, seg)
+        if sid in clean_points:
+            other_points.append(clean_points[sid])
         clean_points[sid] = {
             "scene_id": sid,
             "time": format_text_llm_scene_timestamp(seg.get("start", 0)),
@@ -718,10 +721,13 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             summary = " ".join(summary_words[:summary_max_words]).rstrip(" ,;:") + "…"
         payload["executive_summary"] = summary
 
-    max_key_points = max(1, int(setting("text_llm_max_key_points", 18)))
-    payload["key_points"] = sorted(clean_points.values(), key=lambda p: (float(source_by_id[p["scene_id"]].get("start", 0) or 0), p["scene_id"]))[
-        :max_key_points
-    ]
+    # Keep the validated extra claims in the same scene; the representative used
+    # for the summary is not an implicit one-item limit for the full report.
+    all_points = [*other_points, *clean_points.values()]
+    unique = {(p["scene_id"], _norm(p["text"])): p for p in all_points}
+    payload["key_points"] = sorted(
+        unique.values(), key=lambda p: (float(source_by_id[p["scene_id"]].get("start", 0) or 0), p["scene_id"])
+    )
     return payload
 
 def _vce_canonicalize_confirmed_standard_names(payload, segments):
