@@ -390,7 +390,9 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
 
     def _get_supported_sources(claim: str, seg: Dict[str, Any]) -> List[str]:
         sources = _field_sources(seg)
-        return [kind for kind in source_kinds if _supports(claim, sources.get(kind, ""))]
+        signed = {value for value, _ in _values(claim) if value.startswith(("+", "-"))}
+        return [kind for kind in source_kinds if _supports(claim, sources.get(kind, ""))
+                and signed <= {value for value, _ in _values(sources.get(kind, ""))}]
 
     def _specific_evidence(point):
         required = _values(point["text"])
@@ -427,9 +429,10 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         if sid == last_sid and spoken_result_end_card and result_cues.search(text_value):
             text_value = "В речи сообщается, что объект не соответствует нормативу."
         text_key = _norm(text_value)
-        if not text_key or (sid, text_key) in seen_by_scene:
+        claim_key = (sid, text_key, frozenset(_values(text_value)))
+        if not text_key or claim_key in seen_by_scene:
             continue
-        seen_by_scene.add((sid, text_key))
+        seen_by_scene.add(claim_key)
         evidence = _get_supported_sources(text_value, seg)
         # If model's wording cannot be grounded in any source, prefer a short source-derived statement.
         if not evidence:

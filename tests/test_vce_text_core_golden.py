@@ -211,6 +211,22 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.assertIn(changed, claims)
         self.assertIn(alternative, claims)
 
+    def test_opposite_signed_values_are_distinct_and_need_source(self):
+        core.configure_settings_reader(_reader("generic"))
+        negative = "Отметка пола составляет −5 мм."
+        positive = "Отметка пола составляет +5 мм."
+        def run(source, claims):
+            scene = {"scene_id": 1, "start": 0, "end": 10, "audio_transcript": source}
+            data = {"key_points": [{"scene_id": 1, "text": value, "evidence": ["speech"]}
+                                   for value in claims]}
+            return " ".join(p["text"] for p in core.postprocess_text_llm_payload(data, [scene])["key_points"])
+        with self.subTest("both signs occur"):
+            both = run(f"{negative} {positive}", [negative, positive])
+            self.assertIn(negative, both)
+            self.assertIn(positive, both)
+        with self.subTest("unsupported positive sign"):
+            self.assertNotIn("+5 мм", run(negative, [positive]))
+
     def test_extra_claim_cannot_add_unsupported_value_or_unit(self):
         core.configure_settings_reader(_reader("generic"))
         true_claim = "Отметка антресоли составляет 3120 мм."
