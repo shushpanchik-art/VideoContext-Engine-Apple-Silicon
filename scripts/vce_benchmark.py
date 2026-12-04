@@ -343,6 +343,15 @@ def summarize(records: list[dict[str, Any]], baseline: str | None = None) -> dic
             if run_id == baseline:
                 continue
             paired = [(base_by_case[item["case_id"]], item) for item in items if item["case_id"] in base_by_case]
+            for base, candidate in paired:
+                case_id = candidate["case_id"]
+                if normalize_text(base["reference"]) != normalize_text(candidate["reference"]):
+                    raise ValueError(f"Refusing to pair {case_id!r} for {run_id!r}: reference transcripts differ.")
+                base_duration = base["video_seconds"]
+                candidate_duration = candidate["video_seconds"]
+                if (base_duration is not None and candidate_duration is not None
+                        and abs(base_duration - candidate_duration) > 1e-6):
+                    raise ValueError(f"Refusing to pair {case_id!r} for {run_id!r}: video durations differ.")
             pairs_quality = [(a, b) for a, b in paired if a["wer"] is not None and b["wer"] is not None]
             pairs_cer = [(a, b) for a, b in paired if a["cer"] is not None and b["cer"] is not None]
             pairs_rtf = [(a, b) for a, b in paired if a["rtf"] is not None and b["rtf"] is not None]
