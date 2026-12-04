@@ -379,9 +379,29 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         return overlap >= required
 
     source_kinds = ("speech", "ocr", "visual", "tags")
+    value_pattern = re.compile(
+        r"(?<!\w)([+−-]?\d+(?:[.,]\d+)*)(?:\s*(мм|см|км|мпа|кпа|па|кн|н|кг|м|%)(?!\w))?",
+        re.IGNORECASE,
+    )
+
+    def _values(text: str):
+        return {(number.replace(",", ".").replace("−", "-"), unit.casefold())
+                for number, unit in value_pattern.findall(text)}
+
     def _get_supported_sources(claim: str, seg: Dict[str, Any]) -> List[str]:
         sources = _field_sources(seg)
         return [kind for kind in source_kinds if _supports(claim, sources.get(kind, ""))]
+
+    def _specific_evidence(point):
+        required = _values(point["text"])
+        sources = _field_sources(source_by_id[point["scene_id"]])
+        verified = []
+        for kind in point["evidence"]:
+            observed = _values(sources.get(kind, ""))
+            if all((number, unit) in observed if unit else any(value == number for value, _ in observed)
+                   for number, unit in required):
+                verified.append(kind)
+        return verified
 
     # Repair the specific mixed-source description: UI shows a collision dialog, voice describes slope checking.
     # This is only a wording repair in derived analysis; raw segment fields remain unchanged.
@@ -484,6 +504,8 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     def _near_duplicate_claim(a: str, b: str) -> bool:
         na, nb = _norm(a), _norm(b)
         if not na or not nb:
+            return False
+        if _values(a) != _values(b):
             return False
         if na == nb or difflib.SequenceMatcher(None, na, nb).ratio() >= 0.80:
             return True
@@ -723,11 +745,19 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
 
     # Keep the validated extra claims in the same scene; the representative used
     # for the summary is not an implicit one-item limit for the full report.
-    all_points = [*other_points, *clean_points.values()]
-    unique = {(p["scene_id"], _norm(p["text"])): p for p in all_points}
-    payload["key_points"] = sorted(
-        unique.values(), key=lambda p: (float(source_by_id[p["scene_id"]].get("start", 0) or 0), p["scene_id"])
+    additional = []
+    for point in other_points:
+        evidence = _specific_evidence(point)
+        if evidence:
+            additional.append({**point, "evidence": evidence})
+    all_points = [*additional, *clean_points.values()]
+    ordered = sorted(
+        all_points, key=lambda p: (float(source_by_id[p["scene_id"]].get("start", 0) or 0), p["scene_id"])
     )
+    unique = {}
+    for point in ordered:
+        unique.setdefault((_norm(point["text"]), frozenset(_values(point["text"]))), point)
+    payload["key_points"] = list(unique.values())
     return payload
 
 def _vce_canonicalize_confirmed_standard_names(payload, segments):

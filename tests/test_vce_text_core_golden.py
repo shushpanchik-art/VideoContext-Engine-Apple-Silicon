@@ -193,6 +193,39 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.assertEqual([p["text"] for p in result["key_points"]], claims)
         self.assertTrue(all(p["scene_id"] == 1 for p in result["key_points"]))
 
+    def test_repeated_secondary_claim_across_scenes_does_not_duplicate(self):
+        core.configure_settings_reader(_reader("generic"))
+        repeated = "Архив хранится в закрытой комнате здания."
+        changed = "Отметка антресоли составляет 3120 мм."
+        alternative = "Отметка антресоли составляет 3320 мм."
+        scenes = [
+            {"scene_id": 1, "start": 0, "end": 10, "audio_transcript": repeated + " " + changed},
+            {"scene_id": 2, "start": 10, "end": 20, "audio_transcript": repeated + " " + alternative},
+        ]
+        payload = {"executive_summary": "Сводка.", "topics": [], "entities": [], "scene_enrichment": [],
+                   "key_points": [{"scene_id": sid, "text": text, "evidence": ["speech"]}
+                                  for sid, text in [(1, repeated), (1, changed), (2, repeated), (2, alternative)]]}
+        result = core.postprocess_text_llm_payload(payload, scenes, "")
+        claims = [p["text"] for p in result["key_points"]]
+        self.assertEqual(claims.count(repeated), 1)
+        self.assertIn(changed, claims)
+        self.assertIn(alternative, claims)
+
+    def test_extra_claim_cannot_add_unsupported_value_or_unit(self):
+        core.configure_settings_reader(_reader("generic"))
+        true_claim = "Отметка антресоли составляет 3120 мм."
+        other_claim = "Усилие крепежа составляет 38 кН."
+        scene = {"scene_id": 1, "start": 0, "end": 10,
+                 "audio_transcript": true_claim + " " + other_claim}
+        for unsupported in ("Отметка антресоли составляет 3270 мм.",
+                            "Отметка антресоли составляет 3120 см."):
+            with self.subTest(unsupported=unsupported):
+                data = {"key_points": [{"scene_id": 1, "text": value, "evidence": ["speech"]}
+                                       for value in (unsupported, other_claim)]}
+                text = " ".join(p["text"] for p in core.postprocess_text_llm_payload(data, [scene])["key_points"])
+                self.assertNotIn(unsupported, text)
+                self.assertIn(other_claim, text)
+
     def test_near_duplicate_claims_are_never_left_identical(self):
         """Cross-scene near-duplicates must not survive as identical strings.
 
