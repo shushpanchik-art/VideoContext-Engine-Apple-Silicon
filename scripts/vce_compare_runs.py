@@ -137,16 +137,43 @@ def effective_settings(base, overrides):
     mode = form.get("analysis_mode", "full").strip().lower()
     if mode not in {"full", "whisper_ocr", "ocr_only"}:
         raise ValueError(f"Недопустимый analysis_mode: {mode!r}")
+    forced_skips = {"skip_audio": mode == "ocr_only", "skip_visual": mode != "full"}
+    for field, forced in forced_skips.items():
+        if field not in overrides:
+            form[field] = "true" if forced else "false"
+            continue
+        explicit = form.get(field, "").strip().lower()
+        truthy = {"1", "true", "t", "yes", "y", "on"}
+        falsy = {"0", "false", "f", "no", "n", "off"}
+        if explicit not in truthy | falsy:
+            raise ValueError(f"{field} должен быть логическим значением.")
+        if forced and explicit in falsy:
+            raise ValueError(f"{field}=false несовместим с analysis_mode={mode!r}.")
+        form[field] = "true" if explicit in truthy else "false"
     form.update({
         "analysis_mode": mode,
-        "skip_audio": "true" if mode == "ocr_only" else "false",
-        "skip_visual": "true" if mode != "full" else "false",
         "response_format": "json",
         # The runner saves the response itself; avoid VCE overwriting context files in its project folder.
         "generate_txt": "false",
         "generate_json": "false",
     })
     return form
+
+
+def result_status(payload, form):
+    """An HTTP success is not a successful run if a required Text LLM stage failed."""
+    stage = payload.get("text_llm")
+    if not isinstance(stage, dict):
+        stage = {}
+    status = str(stage.get("status", "")).strip().lower()
+    required = str(form.get("text_llm_enabled", "")).strip().lower() in {
+        "1", "true", "t", "yes", "y", "on",
+    }
+    if stage.get("error") or status in {"error", "failed", "cancelled"}:
+        return "incomplete", f"Text LLM: {stage.get('error') or status}"
+    if required and status != "success":
+        return "incomplete", f"Text LLM: ожидаемый этап не подтверждён ({status or 'нет статуса'})."
+    return "ok", ""
 
 
 def send_chunk(connection, data):
@@ -464,7 +491,10 @@ def write_comparison(out_dir, video_path, results):
         table.append(f"| {item['name']} | {item['status']} | {api_time} | {elapsed} | {whisper} | {vlm} | {apple_ocr} | {ffmpeg_ocr} | {text_llm_time} | {scenes} | runs/{item['slug']} |")
         name = html.escape(item["name"])
         setting_text = html.escape(json.dumps(item.get("effective_settings", {}), ensure_ascii=False, indent=2))
-        if item["status"] == "ok":
+        if item["status"] in {"ok", "incomplete"}:
+            result_label = '<p class="ok">Готово</p>' if item["status"] == "ok" else (
+                '<p class="fail">Неполный результат: ' + html.escape(item.get("error", "")) + '</p>'
+            )
             enhanced = payload.get("enhanced_analysis", {}) if isinstance(payload, dict) else {}
             summary = enhanced.get("executive_summary") or meta.get("global_summary", "")
             report = html.escape(item.get("report_text", ""))
@@ -474,7 +504,7 @@ def write_comparison(out_dir, video_path, results):
                 "<li>" + html.escape(label) + ": " + f"{seconds:.2f}" + " с</li>" for label, seconds in stages
             ) + "</ul>" if stages else ""
             cards.append(
-                '<section class="card"><h2>' + name + '</h2><p class="ok">Готово</p>'
+                '<section class="card"><h2>' + name + '</h2>' + result_label
                 + '<div class="stats"><div><small>Время VCE</small><strong>' + html.escape(str(api_time))
                 + ' с</strong></div><div><small>Полное время запроса</small><strong>' + html.escape(str(elapsed))
                 + ' с</strong></div><div><small>Сцен</small><strong>' + html.escape(str(scenes))
@@ -492,7 +522,9 @@ def write_comparison(out_dir, video_path, results):
                 + setting_text + '</pre></details></section>'
             )
         table += ["", f"## {item['name']}", ""]
-        if item["status"] == "ok":
+        if item["status"] in {"ok", "incomplete"}:
+            if item["status"] == "incomplete":
+                table += [f"- Неполный результат: {item.get('error', '')}"]
             table += [
                 f"- Результат: runs/{item['slug']}/report.txt",
                 f"- Полный JSON: runs/{item['slug']}/result.json",
@@ -541,18 +573,18 @@ def main(argv=None):
         if out_dir.exists() and any(out_dir.iterdir()):
             raise ValueError(f"Папка результатов не пуста: {out_dir}. Выбери новую папку, чтобы ничего не перезаписать.")
         profiles = load_profiles(profiles_path)
-        out_dir.mkdir(parents=True, exist_ok=True)
         if args.base_settings:
             base = read_object(args.base_settings)
             settings_source = str(args.base_settings.expanduser().resolve())
         else:
             base = get_server_settings(args.base_url, args.timeout)
             settings_source = args.base_url.rstrip("/") + "/api/v1/ui-settings"
+        prepared = [(profile, effective_settings(base, profile["settings"])) for profile in profiles]
+        out_dir.mkdir(parents=True, exist_ok=True)
         results = []
-        for index, profile in enumerate(profiles, 1):
+        for index, (profile, form) in enumerate(prepared, 1):
             run_dir = out_dir / "runs" / profile["slug"]
             run_dir.mkdir(parents=True, exist_ok=True)
-            form = effective_settings(base, profile["settings"])
             record = {
                 "name": profile["name"], "slug": profile["slug"],
                 "status": "failed", "effective_settings": form, "elapsed_seconds": None,
@@ -567,10 +599,14 @@ def main(argv=None):
                 report = make_report(profile["name"], payload, elapsed)
                 write_json(run_dir / "result.json", payload)
                 (run_dir / "report.txt").write_text(report, encoding="utf-8")
-                record.update({"status": "ok", "payload": payload, "http_status": status,
+                run_status, run_error = result_status(payload, form)
+                record.update({"status": run_status, "payload": payload, "http_status": status,
                                "elapsed_seconds": round(elapsed, 3), "report_text": report})
+                if run_error:
+                    record["error"] = run_error
                 write_json(run_dir / "run.json", {
-                    "profile": profile["name"], "status": "ok", "http_status": status,
+                    "profile": profile["name"], "status": run_status, "http_status": status,
+                    **({"error": run_error} if run_error else {}),
                     "elapsed_seconds": round(elapsed, 3),
                     "api_process_seconds": payload.get("meta", {}).get("process_time") if isinstance(payload.get("meta"), dict) else None,
                     "video_duration_seconds": payload.get("meta", {}).get("duration") if isinstance(payload.get("meta"), dict) else None,
@@ -578,7 +614,10 @@ def main(argv=None):
                     "text_llm": payload.get("text_llm") if isinstance(payload.get("text_llm"), dict) else None,
                     "settings": form,
                 })
-                print(f"    готово: время запроса {elapsed:.1f} с", flush=True)
+                if run_status == "ok":
+                    print(f"    готово: время запроса {elapsed:.1f} с", flush=True)
+                else:
+                    print(f"    неполный результат: {run_error}", flush=True)
             except Exception as exc:
                 record["error"] = str(exc)
                 (run_dir / "error.txt").write_text(str(exc) + "\n", encoding="utf-8")
