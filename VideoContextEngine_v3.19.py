@@ -5617,17 +5617,6 @@ async def analyze_video(
         json_payload["txt_download_id"] = txt_download_id
         json_payload["json_download_id"] = None
         json_payload["output_directory"] = str(output_directory.resolve())
-        if generate_json:
-            json_output_name = f"{sanitize_filename(source_name)}_context.json"
-            json_payload["json_filename"] = json_output_name
-            json_download_id = secrets.token_urlsafe(24)
-            json_payload["json_download_id"] = json_download_id
-            json_path = str((output_directory / json_output_name).resolve())
-            with open(json_path, "w", encoding="utf-8") as json_file:
-                json.dump(json_payload, json_file, ensure_ascii=False, indent=2)
-                json_file.write("\n")
-            OUTPUT_FILE_REGISTRY[json_download_id] = (Path(json_path), json_output_name)
-
         text_llm_backend_info = (
             _vce_request_diagnostics(VCE_BACKEND_DIAGNOSTICS).get("text_llm")
             or _vce_request_diagnostics(VCE_MLX_RUNTIME_DIAGNOSTICS).get("text_llm")
@@ -5653,6 +5642,18 @@ async def analyze_video(
             "runtime": _vce_public_runtime_summary(text_llm_backend_info),
             "error": text_llm_error or None,
         }
+
+        if generate_json:
+            json_output_name = f"{sanitize_filename(source_name)}_context.json"
+            json_payload["json_filename"] = json_output_name
+            json_download_id = secrets.token_urlsafe(24)
+            json_payload["json_download_id"] = json_download_id
+            json_path = str((output_directory / json_output_name).resolve())
+            with open(json_path, "w", encoding="utf-8") as json_file:
+                json.dump(json_payload, json_file, ensure_ascii=False, indent=2)
+                json_file.write("\n")
+            OUTPUT_FILE_REGISTRY[json_download_id] = (Path(json_path), json_output_name)
+
         set_job_progress(
             job_id, "completed", 100, "TXT/JSON сформированы; обработка завершена", stage_index=6, stage_count=6, status="done", indeterminate=False
         )
