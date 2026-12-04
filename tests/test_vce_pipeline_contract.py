@@ -50,8 +50,15 @@ class EngineCoreWiringTests(unittest.TestCase):
     def test_parser_and_text_export_keep_the_late_key_points(self):
         names = {"_text_llm_clip", "_text_llm_extract_json_object",
                  "_text_llm_parse_json", "format_text_llm_report"}
-        module = ast.Module(body=[node for node in self.tree.body
-                                  if getattr(node, "name", None) in names], type_ignores=[])
+        backend_constants = {"VCE_INFERENCE_BACKEND_LLAMA_CPP", "VCE_INFERENCE_BACKEND_MLX"}
+        module = ast.Module(body=[
+            node for node in self.tree.body
+            if getattr(node, "name", None) in names
+            or isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id in backend_constants
+                for target in node.targets
+            )
+        ], type_ignores=[])
         ns = {"Any": Any, "Dict": Dict, "json": json, "re": re,
               "setting": lambda name, fallback: SETTINGS.get(name, fallback),
               "_text_llm_normalize_list": core._text_llm_normalize_list}
