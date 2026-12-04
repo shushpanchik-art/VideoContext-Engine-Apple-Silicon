@@ -2614,8 +2614,17 @@ def run_text_llm_postprocess(
                 pass
 
 
-def format_text_llm_report(payload: Dict[str, Any]) -> str:
-    lines = ["", "=" * 56, "СМЫСЛОВОЙ АНАЛИЗ И СТРУКТУРИРОВАНИЕ (Qwen3.5-9B-MLX-4bit)", "=" * 56]
+def format_text_llm_report(payload: Dict[str, Any], *, backend: str = "", model: str = "") -> str:
+    title = "СМЫСЛОВОЙ АНАЛИЗ И СТРУКТУРИРОВАНИЕ"
+    backend_label = {
+        VCE_INFERENCE_BACKEND_LLAMA_CPP: "llama.cpp",
+        VCE_INFERENCE_BACKEND_MLX: "MLX",
+    }.get(backend)
+    model_label = " ".join(str(model or "").split()).replace(chr(92), "/").rstrip("/").rsplit("/", 1)[-1]
+    labels = [value for value in (backend_label, model_label) if value]
+    if labels:
+        title += " (" + " · ".join(labels) + ")"
+    lines = ["", "=" * 56, title, "=" * 56]
     if payload.get("executive_summary"):
         lines.extend(["", "КРАТКОЕ РЕЗЮМЕ", payload["executive_summary"]])
     if payload.get("topics"):
@@ -5468,7 +5477,9 @@ async def analyze_video(
         )
 
         if text_llm_result:
-            text_report_content += format_text_llm_report(text_llm_result)
+            text_report_content += format_text_llm_report(
+                text_llm_result, backend=inference_backend, model=text_llm_model
+            )
 
         txt_output_name = None
         txt_download_id = None
