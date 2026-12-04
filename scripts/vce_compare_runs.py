@@ -573,18 +573,18 @@ def main(argv=None):
         if out_dir.exists() and any(out_dir.iterdir()):
             raise ValueError(f"Папка результатов не пуста: {out_dir}. Выбери новую папку, чтобы ничего не перезаписать.")
         profiles = load_profiles(profiles_path)
-        out_dir.mkdir(parents=True, exist_ok=True)
         if args.base_settings:
             base = read_object(args.base_settings)
             settings_source = str(args.base_settings.expanduser().resolve())
         else:
             base = get_server_settings(args.base_url, args.timeout)
             settings_source = args.base_url.rstrip("/") + "/api/v1/ui-settings"
+        prepared = [(profile, effective_settings(base, profile["settings"])) for profile in profiles]
+        out_dir.mkdir(parents=True, exist_ok=True)
         results = []
-        for index, profile in enumerate(profiles, 1):
+        for index, (profile, form) in enumerate(prepared, 1):
             run_dir = out_dir / "runs" / profile["slug"]
             run_dir.mkdir(parents=True, exist_ok=True)
-            form = effective_settings(base, profile["settings"])
             record = {
                 "name": profile["name"], "slug": profile["slug"],
                 "status": "failed", "effective_settings": form, "elapsed_seconds": None,

@@ -29,6 +29,26 @@ class ExplicitProfileControls(unittest.TestCase):
             runner.effective_settings({}, {"skip_audio": "maybe"})
 
 
+class AllProfilesPreflight(unittest.TestCase):
+    def test_invalid_second_profile_never_posts_or_creates_results(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            (root / "input.mp4").write_bytes(b"synthetic")
+            (root / "base.json").write_text("{}")
+            (root / "profiles.json").write_text(json.dumps({"profiles": [
+                {"name": "first"},
+                {"name": "second", "settings": {"analysis_mode": "ocr_only", "skip_audio": False}},
+            ]}))
+            out = root / "out"
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(runner, "post_video", return_value=({"meta": {}}, 200, 1.0)) as posted, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = runner.main(["--video", str(root / "input.mp4"), "--profiles", str(root / "profiles.json"), "--base-settings", str(root / "base.json"), "--out-dir", str(out)])
+            self.assertEqual(rc, 2)
+            posted.assert_not_called()
+            self.assertFalse(out.exists())
+            self.assertIn("skip_audio", stderr.getvalue())
+
+
 class RequiredStageGate(unittest.TestCase):
     def run_fixture(self, payload, required, expected_status):
         with tempfile.TemporaryDirectory() as workspace:
