@@ -4088,11 +4088,11 @@ async def _vce_shutdown_server(request: Request):
         raise HTTPException(status_code=403, detail="Остановка разрешена только с локального компьютера")
 
     origin = request.headers.get("origin", "")
-    if origin and not (
-        origin.startswith("http://127.0.0.1:7555")
-        or origin.startswith("http://localhost:7555")
-        or origin.startswith("http://[::1]:7555")
-    ):
+    if origin and origin not in {
+        "http://127.0.0.1:7555",
+        "http://localhost:7555",
+        "http://[::1]:7555",
+    }:
         raise HTTPException(status_code=403, detail="Недопустимый Origin для остановки локального сервера")
 
     async def _stop_after_response():
