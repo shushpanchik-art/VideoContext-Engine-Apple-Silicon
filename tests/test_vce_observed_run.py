@@ -97,7 +97,8 @@ class ObservedRunHelpersTests(unittest.TestCase):
         self.assertEqual(fields["generate_json"], False)
         self.assertEqual(fields["response_format"], "json")
         self.assertEqual(fields["enable_stage_timing"], True)
-        self.assertEqual(fields["enable_mlx_whisper"], True)
+        self.assertIs(fields["enable_mlx_whisper"], False)
+        self.assertEqual(origins["enable_mlx_whisper"], "OpenAPI default")
         self.assertEqual(fields["text_llm_enabled"], True)
         self.assertIn("job_id", origins)
 
