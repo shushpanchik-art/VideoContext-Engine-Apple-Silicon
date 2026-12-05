@@ -40,7 +40,7 @@ REGRESSION_TESTS_PASSED=0
 AB_STARTED=0
 MISSING_FILES=""
 FILES="
-VideoContextEngine_v3.19.py ad3c6cd6fcbef3e65364fea698b24da05026f51d
+VideoContextEngine_v3.19.py dc107c86c30d3dd6069d29251ec60fcbdae271ce
 tools/bench/vce_observed_llama_cpp_run.py 9d17f43117ac8b857f08b28a0c206c8f4b663593
 tools/bench/vce_run_nsrspec_ab.command 56bc59d653803b9508b778c4dc5084fe35e201b1
 tools/bench/vce_runtime_watchdog.py 6d60468a5ba2251d0c639fb917018234d5a0bf89
@@ -50,7 +50,7 @@ domain_profiles/__init__.py 00c837b7966783e071ec17ebfecf347cfe6dd12d
 domain_profiles/nsrspec.py aada467c7060b44487e9d2e3ee038c1b67b7f098
 tools/bench/install_vce_mtmd_loader_fix.py 934739bd0b5f70dc26665adc115a181d365330e0
 vce_core/__init__.py 04afc9998ab40a0f5c70d0f5d05b0ce04fbd33bd
-vce_core/text_reconcile.py 6d7f6190c957d72709c7b7338006a14b92dd4d3c
+vce_core/text_reconcile.py 4183c687e74eadfdecb22cda734487fa356c1731
 "
 
 upload_patch_validation_logs() {

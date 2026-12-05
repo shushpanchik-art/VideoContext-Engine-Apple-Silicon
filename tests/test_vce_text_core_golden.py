@@ -159,18 +159,88 @@ class TextCoreGoldenTests(unittest.TestCase):
         ]
         self.assertEqual(len(cadlib), 1, f"expected one CADLib claim, got {len(cadlib)}")
 
-    def test_key_point_limit_setting_is_respected(self):
-        """Lowering the configured limit must visibly reduce the number of key points."""
-        core.configure_settings_reader(lambda n, f: (
-            1 if n == "text_llm_max_key_points" else
-            "generic" if n == "domain_profile" else
-            SETTINGS.get(n, f)
-        ))
-        limited = core.postprocess_text_llm_payload(
-            copy.deepcopy(self.payload), copy.deepcopy(self.segments), ""
-        )
-        self.assertLessEqual(len(limited["key_points"]), 1,
-                             "text_llm_max_key_points was ignored")
+    def test_long_report_retains_late_supported_key_points(self):
+        """The old config still loads, but cannot silently truncate the analytical list."""
+        core.configure_settings_reader(_reader("generic"))
+        examples = ("Отметка пола", "Глубина котлована", "Уклон кровли", "Ширина пролета",
+                    "Высота ограждений", "Размер проема", "Длина балки", "Количество ступеней",
+                    "Освещение в коридоре", "Прочность раствора", "Класс бетона", "Толщина фанеры",
+                    "Масса опоры", "Площадь перекрытия", "Сечение провода", "Давление подачи",
+                    "Температура воды", "Скорость потока", "Объем бака", "Радиус изгиба",
+                    "Огнестойкость перегородки", "Шаг креплений", "Диаметр трубы", "Высота антресоли")
+        scenes, points = [], []
+        for num, title in enumerate(examples, 1):
+            claim = f"{title}: {num * 17} единиц."
+            scenes.append({"scene_id": num, "start": num * 90, "end": num * 90 + 10,
+                           "audio_transcript": claim, "ocr_text": "", "visual_description": ""})
+            points.append({"scene_id": num, "text": claim, "evidence": ["speech"]})
+        payload = {"executive_summary": "Сводка проверенных результатов.", "topics": [],
+                   "entities": [], "scene_enrichment": [], "key_points": points}
+        result = core.postprocess_text_llm_payload(payload, scenes, "")
+        self.assertEqual([p["scene_id"] for p in result["key_points"]], list(range(1, 25)))
+        self.assertIn("Высота антресоли", result["key_points"][-1]["text"])
+
+    def test_two_supported_distinct_claims_in_one_scene_survive_once(self):
+        core.configure_settings_reader(_reader("generic"))
+        claims = ["Отметка антресоли составляет 3120 мм.", "Усилие крепежа составляет 38 кН."]
+        scene = {"scene_id": 1, "start": 0, "end": 90, "audio_transcript": " ".join(claims),
+                 "ocr_text": "", "visual_description": ""}
+        points = [{"scene_id": 1, "text": text, "evidence": ["speech"]}
+                  for text in [*claims, claims[0]]]
+        payload = {"executive_summary": "Сводка.", "topics": [], "entities": [],
+                   "scene_enrichment": [], "key_points": points}
+        result = core.postprocess_text_llm_payload(payload, [scene], "")
+        self.assertEqual([p["text"] for p in result["key_points"]], claims)
+        self.assertTrue(all(p["scene_id"] == 1 for p in result["key_points"]))
+
+    def test_repeated_secondary_claim_across_scenes_does_not_duplicate(self):
+        core.configure_settings_reader(_reader("generic"))
+        repeated = "Архив хранится в закрытой комнате здания."
+        changed = "Отметка антресоли составляет 3120 мм."
+        alternative = "Отметка антресоли составляет 3320 мм."
+        scenes = [
+            {"scene_id": 1, "start": 0, "end": 10, "audio_transcript": repeated + " " + changed},
+            {"scene_id": 2, "start": 10, "end": 20, "audio_transcript": repeated + " " + alternative},
+        ]
+        payload = {"executive_summary": "Сводка.", "topics": [], "entities": [], "scene_enrichment": [],
+                   "key_points": [{"scene_id": sid, "text": text, "evidence": ["speech"]}
+                                  for sid, text in [(1, repeated), (1, changed), (2, repeated), (2, alternative)]]}
+        result = core.postprocess_text_llm_payload(payload, scenes, "")
+        claims = [p["text"] for p in result["key_points"]]
+        self.assertEqual(claims.count(repeated), 1)
+        self.assertIn(changed, claims)
+        self.assertIn(alternative, claims)
+
+    def test_opposite_signed_values_are_distinct_and_need_source(self):
+        core.configure_settings_reader(_reader("generic"))
+        negative = "Отметка пола составляет −5 мм."
+        positive = "Отметка пола составляет +5 мм."
+        def run(source, claims):
+            scene = {"scene_id": 1, "start": 0, "end": 10, "audio_transcript": source}
+            data = {"key_points": [{"scene_id": 1, "text": value, "evidence": ["speech"]}
+                                   for value in claims]}
+            return " ".join(p["text"] for p in core.postprocess_text_llm_payload(data, [scene])["key_points"])
+        with self.subTest("both signs occur"):
+            both = run(f"{negative} {positive}", [negative, positive])
+            self.assertIn(negative, both)
+            self.assertIn(positive, both)
+        with self.subTest("unsupported positive sign"):
+            self.assertNotIn("+5 мм", run(negative, [positive]))
+
+    def test_extra_claim_cannot_add_unsupported_value_or_unit(self):
+        core.configure_settings_reader(_reader("generic"))
+        true_claim = "Отметка антресоли составляет 3120 мм."
+        other_claim = "Усилие крепежа составляет 38 кН."
+        scene = {"scene_id": 1, "start": 0, "end": 10,
+                 "audio_transcript": true_claim + " " + other_claim}
+        for unsupported in ("Отметка антресоли составляет 3270 мм.",
+                            "Отметка антресоли составляет 3120 см."):
+            with self.subTest(unsupported=unsupported):
+                data = {"key_points": [{"scene_id": 1, "text": value, "evidence": ["speech"]}
+                                       for value in (unsupported, other_claim)]}
+                text = " ".join(p["text"] for p in core.postprocess_text_llm_payload(data, [scene])["key_points"])
+                self.assertNotIn(unsupported, text)
+                self.assertIn(other_claim, text)
 
     def test_near_duplicate_claims_are_never_left_identical(self):
         """Cross-scene near-duplicates must not survive as identical strings.

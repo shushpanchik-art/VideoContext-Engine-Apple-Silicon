@@ -2166,8 +2166,6 @@ def _text_llm_parse_json(raw: str) -> Dict[str, Any]:
             "text": text_value.strip()[:700],
             "evidence": _text_llm_normalize_list(item.get("evidence"), 6),
         })
-        if len(clean_points) >= max(1, int(setting("text_llm_max_key_points", 18))):
-            break
     payload["key_points"] = clean_points
 
     clean_entities = []
@@ -2355,7 +2353,6 @@ def run_text_llm_postprocess(
 
         summary_min_words = max(0, int(setting("text_llm_summary_min_words", 50)))
         summary_max_words = max(summary_min_words, int(setting("text_llm_summary_max_words", 90)))
-        max_key_points = max(1, int(setting("text_llm_max_key_points", 18)))
         max_topics = max(1, int(setting("text_llm_max_topics", 15)))
         domain_instructions = _vce_domain_profile_instructions()
         instruction = (
@@ -2376,7 +2373,8 @@ def run_text_llm_postprocess(
                             "в аудио, и то, что показано на экране. "
             "Разделяй утверждения по источникам: не приписывай аудио визуальному ряду, OCR — речи, "
             "а наличие интерфейсного окна не считай доказательством результата операции без подтверждения. "
-                            f"Key_points: максимум {max_key_points} коротких аналитических тезисов, обычно до 30 слов. "
+                            "Key_points: короткие подтверждённые аналитические тезисы, обычно до 30 слов каждый. "
+                            "Охватывай всю запись, включая поздние самостоятельные факты. "
                             "Не копируй длинные OCR-строки или обрывки транскрипта. Не дублируй смысл между "
                             "соседними сценами: выделяй конкретное изменение, этап, атрибут, функцию или результат, "
                             "только если он подтверждён сценой. "

@@ -379,14 +379,37 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         return overlap >= required
 
     source_kinds = ("speech", "ocr", "visual", "tags")
+    value_pattern = re.compile(
+        r"(?<!\w)([+−-]?\d+(?:[.,]\d+)*)(?:\s*(мм|см|км|мпа|кпа|па|кн|н|кг|м|%)(?!\w))?",
+        re.IGNORECASE,
+    )
+
+    def _values(text: str):
+        return {(number.replace(",", ".").replace("−", "-"), unit.casefold())
+                for number, unit in value_pattern.findall(text)}
+
     def _get_supported_sources(claim: str, seg: Dict[str, Any]) -> List[str]:
         sources = _field_sources(seg)
-        return [kind for kind in source_kinds if _supports(claim, sources.get(kind, ""))]
+        signed = {value for value, _ in _values(claim) if value.startswith(("+", "-"))}
+        return [kind for kind in source_kinds if _supports(claim, sources.get(kind, ""))
+                and signed <= {value for value, _ in _values(sources.get(kind, ""))}]
+
+    def _specific_evidence(point):
+        required = _values(point["text"])
+        sources = _field_sources(source_by_id[point["scene_id"]])
+        verified = []
+        for kind in point["evidence"]:
+            observed = _values(sources.get(kind, ""))
+            if all((number, unit) in observed if unit else any(value == number for value, _ in observed)
+                   for number, unit in required):
+                verified.append(kind)
+        return verified
 
     # Repair the specific mixed-source description: UI shows a collision dialog, voice describes slope checking.
     # This is only a wording repair in derived analysis; raw segment fields remain unchanged.
     point_records = payload.get("key_points", []) if isinstance(payload.get("key_points"), list) else []
     clean_points: Dict[int, Dict[str, Any]] = {}
+    other_points = []
     seen_by_scene = set()
     for point in point_records:
         if not isinstance(point, dict):
@@ -406,9 +429,10 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         if sid == last_sid and spoken_result_end_card and result_cues.search(text_value):
             text_value = "В речи сообщается, что объект не соответствует нормативу."
         text_key = _norm(text_value)
-        if not text_key or (sid, text_key) in seen_by_scene:
+        claim_key = (sid, text_key, frozenset(_values(text_value)))
+        if not text_key or claim_key in seen_by_scene:
             continue
-        seen_by_scene.add((sid, text_key))
+        seen_by_scene.add(claim_key)
         evidence = _get_supported_sources(text_value, seg)
         # If model's wording cannot be grounded in any source, prefer a short source-derived statement.
         if not evidence:
@@ -447,6 +471,8 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             if replacement:
                 text_value = replacement
                 evidence = _get_supported_sources(text_value, seg)
+        if sid in clean_points:
+            other_points.append(clean_points[sid])
         clean_points[sid] = {
             "scene_id": sid,
             "time": format_text_llm_scene_timestamp(seg.get("start", 0)),
@@ -481,6 +507,8 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     def _near_duplicate_claim(a: str, b: str) -> bool:
         na, nb = _norm(a), _norm(b)
         if not na or not nb:
+            return False
+        if _values(a) != _values(b):
             return False
         if na == nb or difflib.SequenceMatcher(None, na, nb).ratio() >= 0.80:
             return True
@@ -718,10 +746,21 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             summary = " ".join(summary_words[:summary_max_words]).rstrip(" ,;:") + "…"
         payload["executive_summary"] = summary
 
-    max_key_points = max(1, int(setting("text_llm_max_key_points", 18)))
-    payload["key_points"] = sorted(clean_points.values(), key=lambda p: (float(source_by_id[p["scene_id"]].get("start", 0) or 0), p["scene_id"]))[
-        :max_key_points
-    ]
+    # Keep the validated extra claims in the same scene; the representative used
+    # for the summary is not an implicit one-item limit for the full report.
+    additional = []
+    for point in other_points:
+        evidence = _specific_evidence(point)
+        if evidence:
+            additional.append({**point, "evidence": evidence})
+    all_points = [*additional, *clean_points.values()]
+    ordered = sorted(
+        all_points, key=lambda p: (float(source_by_id[p["scene_id"]].get("start", 0) or 0), p["scene_id"])
+    )
+    unique = {}
+    for point in ordered:
+        unique.setdefault((_norm(point["text"]), frozenset(_values(point["text"]))), point)
+    payload["key_points"] = list(unique.values())
     return payload
 
 def _vce_canonicalize_confirmed_standard_names(payload, segments):
