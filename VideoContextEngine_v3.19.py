@@ -4501,7 +4501,7 @@ def _vce_build_audio_only_video(video_path, prior_error=""):
             except OSError:
                 # Keep the original audio-extraction error if temp-file cleanup also fails.
                 pass
-def _vce_ensure_opencv_compatible_with_recovery(video_path):
+def _vce_ensure_opencv_compatible_with_recovery(video_path, *, allow_audio_only_fallback=True):
     """Return (usable_path, audio_only_fallback, note), degrading gracefully if possible."""
     import os
     from pathlib import Path
@@ -4556,6 +4556,12 @@ def _vce_ensure_opencv_compatible_with_recovery(video_path):
             except OSError:
                 # Preserve recovery diagnostics; stale temp files are removed at startup.
                 pass
+
+    if not allow_audio_only_fallback:
+        raise HTTPException(status_code=400, detail=(
+            "Не удалось восстановить видеопоток. Распознавание звука отключено, "
+            "поэтому продолжение только по аудио не выполнялось. Исходный файл не изменён."
+        ))
 
     synthetic = None
     compatible = None
@@ -4893,6 +4899,7 @@ async def analyze_video(
         prepared_path, _vce_audio_only_fallback, _vce_media_recovery_note = await asyncio.to_thread(
             _vce_ensure_opencv_compatible_with_recovery,
             original_input_path,
+            allow_audio_only_fallback=not skip_audio,
         )
         if Path(prepared_path).expanduser().resolve() != Path(original_input_path).resolve():
             if owns_temp_path and os.path.exists(original_input_path):
@@ -4911,7 +4918,6 @@ async def analyze_video(
             run_vlm = False
             enable_apple_ocr = False
             enable_ffmpeg_ocr = False
-            skip_audio = False
             analysis_mode = "audio_only_fallback"
             print("⚠️ [Media fallback] " + _vce_media_recovery_note)
         if runtime_profile == VCE_RUNTIME_PROFILE_MLX_PARALLEL and not skip_audio:
