@@ -196,6 +196,30 @@ def format_text_llm_report():
         self.assertTrue(flags.get("fast"))
 
 
+    def test_comparison_selection_rejects_unapplied_profiles_and_failed_repeats(self):
+        row = dict(runs=3, successful_runs=3, all_json_valid=True, all_scene_ids_valid=True,
+                   source_preserved_all=True, total_seconds_median=1)
+        scenarios = (
+            ("A_thinking_off", {"thinking_off_applied_all": False}),
+            ("B_fast_summary", {"prompt_rewrite_ok_all": False, "generated_enrichment_empty_all": True}),
+            ("B_fast_summary", {"prompt_rewrite_ok_all": True, "generated_enrichment_empty_all": False}),
+            ("C_compact_context", {"successful_runs": 1}),
+        )
+        for profile, variant_fields in scenarios:
+            with self.subTest(profile=profile, fields=variant_fields):
+                self.assertEqual(BENCH.select_comparison_profile({profile: dict(row, **variant_fields)}), "baseline")
+
+    def test_comparison_selection_keeps_fastest_fully_verified_profile(self):
+        row = dict(runs=3, successful_runs=3, all_json_valid=True, all_scene_ids_valid=True,
+                   source_preserved_all=True)
+        matrix = {
+            "A_thinking_off": dict(row, total_seconds_median=1, thinking_off_applied_all=False),
+            "B_fast_summary": dict(row, total_seconds_median=2, prompt_rewrite_ok_all=True,
+                                   generated_enrichment_empty_all=True),
+            "C_compact_context": dict(row, total_seconds_median=3),
+        }
+        self.assertEqual(BENCH.select_comparison_profile(matrix), "B_fast_summary")
+
     def test_benchmark_requires_explicit_inputs_and_upload_is_opt_in(self):
         source = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("/Users/", source)
