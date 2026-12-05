@@ -386,7 +386,7 @@ def patch_ui(ui: str) -> str:
     return ui
 
 
-def main() -> int:
+def main(stage: Path | None = None) -> int:
     if not ENGINE.is_file():
         print(f"ERROR: движок не найден: {ENGINE}")
         print("Распакуйте пакет в ~/Downloads/VideoContext-Engine.")
@@ -428,6 +428,15 @@ def main() -> int:
         print(f"ERROR: {exc}")
         print("Файлы проекта не изменены.")
         return 3
+
+    if stage is not None:
+        # Installer stages exactly these changes before opening its rollback window.
+        for path, before, after in ((ENGINE, source_orig, source_new), (UI_FILE, ui_orig, ui_new),
+                                    (timing_path, None, timing_updated)):
+            if after is not None and before != after:
+                (stage / path.name).write_text(after, encoding="utf-8")
+        (stage / "timing-path").write_text(str(timing_path), encoding="utf-8")
+        return 0
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backups = []
@@ -480,4 +489,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--stage":
+        raise SystemExit(main(Path(sys.argv[2])))
     raise SystemExit(main())

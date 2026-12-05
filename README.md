@@ -12,9 +12,7 @@
 curl -fsSL https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engine-Apple-Silicon/main/scripts/install_video_context_engine.command -o /tmp/install_video_context_engine.command && bash /tmp/install_video_context_engine.command
 ```
 
-Установщик сам скачает полный проект в `~/VideoContext-Engine`, установит Python 3.11, FFmpeg и Python-зависимости, создаст виртуальное окружение, сохранит старую локальную папку в резервную копию при необходимости, перенесёт пользовательский `videocontext_settings.json`, применит языковой патч через dry-run, выполнит smoke tests и соберёт `VideoContext Engine.app` в `/Applications`.
-
-Для сборки .app требуются Xcode Command Line Tools. При их отсутствии установщик запустит системный запрос на установку и попросит повторить команду после её завершения. Во время установки введите `STOP`, когда установщик приложения попросит подтвердить, что сервер остановлен.
+Закройте приложение и остановите сервер. Подтвердите установку словом `STOP`. Установщик напечатает выбранный SHA, подготовит новый проект и окружение Python, перенесёт настройки и проверит запуск подписанного приложения. При обновлении прежний проект остаётся на месте. Для сборки нужны Xcode Command Line Tools.
 
 [Подробная инструкция и ручная установка](docs/INSTALL_FROM_PUBLIC_REPO.md).
 

@@ -8,6 +8,10 @@ import WebKit
 /// Standalone VideoContext Engine window plus a persistent menu-bar companion.
 /// The Python/FastAPI server runs without Terminal, with stdout/stderr appended to a log file.
 final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
+    // The installer starts this instance in a private process session and
+    // verifies its child. Never attach to or sweep an unrelated process here.
+    private let installLaunch = CommandLine.arguments.contains("--verify-install")
+
     private var statusItem: NSStatusItem?
     private var statusTextItem: NSMenuItem?
     private var window: NSWindow?
@@ -32,7 +36,7 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
         // A previous app instance may have been force-quit or crashed, leaving
         // its Python engine orphaned. Purge only this project's runtime before
         // checking port 7555, so the new app never attaches to an old server.
-        _ = terminateProjectEngineProcesses(reason: "application launch")
+        if !installLaunch { _ = terminateProjectEngineProcesses(reason: "application launch") }
 
         // This must be a regular app so it has a real window and Dock presence.
         NSApp.setActivationPolicy(.regular)
@@ -61,7 +65,7 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
         if let process = serverProcess, process.isRunning {
             process.terminate()
         }
-        _ = terminateProjectEngineProcesses(reason: "application termination")
+        if !installLaunch { _ = terminateProjectEngineProcesses(reason: "application termination") }
         try? serverLogHandle?.close()
         serverLogHandle = nil
     }
@@ -449,6 +453,7 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
     }
 
     private func serverAvailable() -> Bool {
+        if installLaunch && serverProcess?.isRunning != true { return false }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
         process.arguments = ["--silent", "--fail", "--max-time", "1", MainPage.ui.urlString]
@@ -464,6 +469,7 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
     }
 
     private func apiSchemaAvailable() -> Bool {
+        if installLaunch { return false }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
         process.arguments = ["--silent", "--fail", "--max-time", "1", "http://127.0.0.1:7555/openapi.json"]

@@ -46,9 +46,9 @@ class NativeAppServerLifecycleTests(unittest.TestCase):
 
     def test_full_installer_builds_webkit_app_from_repo_bundle(self):
         source = INSTALLER.read_text(encoding="utf-8")
-        self.assertIn('APP_SOURCE="$REPO_ROOT/macos/VideoContext Engine.app"', source)
+        self.assertIn('APP_SOURCE="$PROJECT_DIR/macos/VideoContext Engine.app"', source)
         self.assertIn("-framework AppKit -framework WebKit", source)
-        self.assertIn("без отдельного окна Terminal", source)
+        self.assertIn('"$APP_SOURCE" "$APP_STAGED"', source)
 
 
 if __name__ == "__main__":
