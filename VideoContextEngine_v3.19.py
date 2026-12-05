@@ -2291,6 +2291,27 @@ def _text_llm_parse_json(raw: str) -> Dict[str, Any]:
 
 
 
+def _vce_text_llm_coverage_note(total_scenes, sent_scenes, context_chars, char_limit, clipped):
+    """Describe limitations in inputs, not missing facts that we cannot observe."""
+    limits = []
+    if sent_scenes < total_scenes:
+        limits.append(f"передано {sent_scenes} сцен из {total_scenes}")
+    if clipped:
+        limits.append("часть текста источников сокращена")
+    if char_limit > 0 and context_chars > char_limit:
+        limits.append(f"подготовленный контекст {context_chars} символов превышает цель {char_limit}")
+    if not limits:
+        return "Все сцены включены в контекст."
+    return "Анализ ограничен входным контекстом: " + "; ".join(limits) + ". Непереданные сведения не оценены."
+
+
+def _vce_text_llm_coverage_uncertainties(uncertainties, note):
+    """Reserve a slot for independently known limitations, even if the model fills the list."""
+    if note == "Все сцены включены в контекст.":
+        return uncertainties
+    return [note] + [item for item in uncertainties if item != note][:29]
+
+
 def run_text_llm_postprocess(
     model_path: str,
     source_name: str,
@@ -2397,7 +2418,7 @@ def run_text_llm_postprocess(
                 break
             context = make_context(smaller)
             context_json = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
-        coverage_note = "Все сцены включены в контекст."
+        total_context_scenes = len(context["scenes"])
         if context_max_scenes > 0 and len(context.get("scenes", [])) > context_max_scenes:
             all_scenes = context["scenes"]
             sample_count = min(context_max_scenes, len(all_scenes))
@@ -2407,19 +2428,13 @@ def run_text_llm_postprocess(
             }))
             context["scenes"] = [all_scenes[i] for i in indices]
             context_json = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
-            coverage_note = (
-                f"Для смысловой разметки переданы {len(context['scenes'])} сцен из {len(all_scenes)}; "
-                f"лимит сцен={context_max_scenes}, сериализованный контекст={len(context_json)} символов."
-            )
-        elif context_max_chars > 0 and len(context_json) > context_max_chars:
-            coverage_note = (
-                f"Контекст после сокращения полей содержит {len(context_json)} символов при лимите "
-                f"{context_max_chars}; сцены не исключались, поскольку лимит сцен отключён "
-                "или количество сцен не превышает его."
-            )
-
-
-
+        clipped_fields = any(
+            str(scene.get(key, "")).endswith(" …[обрезано]")
+            for scene in context["scenes"] for key in ("transcript", "ocr_text", "visual_description")
+        )
+        coverage_note = _vce_text_llm_coverage_note(
+            total_context_scenes, len(context["scenes"]), len(context_json), context_max_chars, clipped_fields
+        )
 
         summary_min_words = max(0, int(setting("text_llm_summary_min_words", 50)))
         summary_max_words = max(summary_min_words, int(setting("text_llm_summary_max_words", 90)))
@@ -2666,7 +2681,7 @@ def run_text_llm_postprocess(
                     raise failure from second_error
         parsed = postprocess_text_llm_payload(parsed, segments, existing_summary)
         if coverage_note != "Все сцены включены в контекст.":
-            parsed["uncertainties"] = (parsed.get("uncertainties", []) + [coverage_note])[:30]
+            parsed["uncertainties"] = _vce_text_llm_coverage_uncertainties(parsed.get("uncertainties", []), coverage_note)
         return parsed
     finally:
         model = None
