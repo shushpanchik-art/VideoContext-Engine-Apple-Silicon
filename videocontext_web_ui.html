@@ -7,7 +7,7 @@
 <style>
 :root{color-scheme:light dark;--bg:#10151d;--panel:#191f2a;--line:#303949;--text:#eef3fa;--muted:#aab6c7;--accent:#6ea8fe;--good:#39c58a;--bad:#ff7272}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-main{max-width:980px;margin:0 auto;padding:28px 18px 54px}h1{font-size:clamp(25px,4vw,36px);margin:0 0 8px}p{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:20px;margin-top:18px}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}button,.button{border:1px solid var(--line);border-radius:10px;background:#252e3d;color:var(--text);padding:10px 14px;font:inherit;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:7px}button.primary{background:#245eb7;border-color:#397bdc}button:disabled{opacity:.45;cursor:not-allowed}.hint{font-size:13px;color:var(--muted)}#empty{border:1px dashed #4b586c;border-radius:14px;padding:28px;text-align:center;color:var(--muted);margin-top:14px}.file-card{border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:12px}.file-top{display:flex;align-items:flex-start;gap:12px;justify-content:space-between}.file-name{font-weight:650;overflow-wrap:anywhere}.file-meta,.status,.progress-caption{font-size:13px;color:var(--muted)}.status{margin-top:8px}.status.good{color:var(--good)}.status.bad{color:var(--bad)}.progress-track{height:10px;background:#303848;border-radius:99px;overflow:hidden;margin-top:9px}.progress-fill{height:100%;width:0;background:var(--accent);border-radius:99px;transition:width .18s linear}.progress-fill.working{width:38%;background:linear-gradient(90deg,#3e79d5,#a9cdfd,#3e79d5);background-size:200% 100%;animation:scan 1.2s linear infinite}.progress-fill.finished{width:100%;background:var(--good)}.progress-fill.failed{width:100%;background:var(--bad)}@keyframes scan{from{background-position:100% 0}to{background-position:-100% 0}}.file-links{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}.file-links a{color:#9dc4ff;text-decoration:none;border-bottom:1px solid #597eaf}.remove{padding:5px 9px;font-size:13px}.topline{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}.pill{font-size:12px;color:var(--muted);border:1px solid var(--line);padding:4px 8px;border-radius:99px}.alert{display:none;border:1px solid #814747;color:#ffbdbd;border-radius:10px;padding:10px;margin-top:12px}.footer{margin-top:24px;color:var(--muted);font-size:13px}.footer a{color:#9dc4ff}
+main{max-width:980px;margin:0 auto;padding:28px 18px 54px}h1{font-size:clamp(25px,4vw,36px);margin:0 0 8px}p{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:20px;margin-top:18px}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}button,.button{border:1px solid var(--line);border-radius:10px;background:#252e3d;color:var(--text);padding:10px 14px;font:inherit;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:7px}button.primary{background:#245eb7;border-color:#397bdc}button:disabled{opacity:.45;cursor:not-allowed}.hint{font-size:13px;color:var(--muted)}#empty{border:1px dashed #4b586c;border-radius:14px;padding:28px;text-align:center;color:var(--muted);margin-top:14px}.file-card{border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:12px}.file-top{display:flex;align-items:flex-start;gap:12px;justify-content:space-between}.file-name{font-weight:650;overflow-wrap:anywhere}.file-meta,.status,.progress-caption{font-size:13px;color:var(--muted)}.status{margin-top:8px}.status.good{color:var(--good)}.status.bad{color:var(--bad)}.status.partial{color:#f1c975}.progress-track{height:10px;background:#303848;border-radius:99px;overflow:hidden;margin-top:9px}.progress-fill{height:100%;width:0;background:var(--accent);border-radius:99px;transition:width .18s linear}.progress-fill.working{width:38%;background:linear-gradient(90deg,#3e79d5,#a9cdfd,#3e79d5);background-size:200% 100%;animation:scan 1.2s linear infinite}.progress-fill.finished{width:100%;background:var(--good)}.progress-fill.partial{width:100%;background:#f1c975}.progress-fill.failed{width:100%;background:var(--bad)}@keyframes scan{from{background-position:100% 0}to{background-position:-100% 0}}.file-links{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}.file-links a{color:#9dc4ff;text-decoration:none;border-bottom:1px solid #597eaf}.remove{padding:5px 9px;font-size:13px}.topline{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}.pill{font-size:12px;color:var(--muted);border:1px solid var(--line);padding:4px 8px;border-radius:99px}.alert{display:none;border:1px solid #814747;color:#ffbdbd;border-radius:10px;padding:10px;margin-top:12px}.footer{margin-top:24px;color:var(--muted);font-size:13px}.footer a{color:#9dc4ff}
 
 .settings-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-top:16px}.setting{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:13px}.setting input:not([type=checkbox]),.setting select{width:100%;padding:9px 10px;border-radius:9px;border:1px solid var(--line);background:#111720;color:var(--text);font:inherit}.setting-checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:16px}.setting-checks label{display:flex;align-items:center;gap:8px;color:var(--text);font-size:14px}.setting-checks input{accent-color:var(--accent)}#settings-status{min-width:180px}#settings-pill.saved{color:var(--good);border-color:var(--good)}#settings-pill.bad{color:var(--bad);border-color:var(--bad)}
 
@@ -320,14 +320,15 @@ button#stop:disabled { color:#4b4217 !important; }
     filesEl.appendChild(card);
   }
   function setState(entry, state, message) {
-    if (entry.progressTimer && (state === 'done' || state === 'error' || state === 'stopped' || state === 'queued')) clearProgressPolling(entry);
+    if (entry.progressTimer && (state === 'done' || state === 'partial' || state === 'error' || state === 'stopped' || state === 'queued')) clearProgressPolling(entry);
     entry.state = state;
-    entry.statusEl.className = 'status' + (state === 'done' ? ' good' : state === 'error' ? ' bad' : '');
+    entry.statusEl.className = 'status' + (state === 'done' ? ' good' : state === 'error' ? ' bad' : state === 'partial' ? ' partial' : '');
     entry.statusEl.textContent = message;
     entry.fill.className = 'progress-fill';
     entry.caption.textContent = message;
     if (state === 'processing') entry.fill.classList.add('working');
     else if (state === 'done') { entry.fill.classList.add('finished'); entry.fill.style.width = '100%'; entry.caption.textContent = '100% · Завершено'; }
+    else if (state === 'partial') { entry.fill.classList.add('partial'); entry.fill.style.width = '100%'; }
     else if (state === 'error') { entry.fill.classList.add('failed'); entry.fill.style.width = '100%'; }
     else if (state === 'uploading') entry.fill.style.width = '0%';
     else if (state === 'queued') { entry.fill.style.width = '0%'; entry.caption.textContent = 'Ожидает обработки'; }
@@ -448,7 +449,7 @@ button#stop:disabled { color:#4b4217 !important; }
       if (!response.ok) return;
       const p = await response.json();
       if (!p || !p.phase || p.phase === 'waiting') return;
-      if (entry.state === 'done' || entry.state === 'error' || entry.state === 'stopped') return;
+      if (entry.state === 'done' || entry.state === 'partial' || entry.state === 'error' || entry.state === 'stopped') return;
       entry.state = 'processing';
       entry.statusEl.className = 'status processing';
       const elapsed = formatElapsed(p.elapsed_seconds);
@@ -542,7 +543,9 @@ button#stop:disabled { color:#4b4217 !important; }
         let data;
         try { data = JSON.parse(xhr.responseText); }
         catch (_) { setState(entry, 'error', 'Ошибка: сервер вернул невалидный JSON'); resolve(); return; }
-        setState(entry, 'done', data.output_directory ? `Готово · TXT/JSON сохранены в ${data.output_directory}` : 'Готово · TXT и JSON сохранены');
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          setState(entry, 'error', 'Ошибка: сервер вернул неожиданный результат'); resolve(); return;
+        }
         const links = [];
         if (data.txt_filename && data.txt_download_id) links.push(['Скачать TXT', data.txt_filename, '/api/v1/output-file/' + encodeURIComponent(data.txt_download_id)]);
         if (data.json_filename && data.json_download_id) links.push(['Скачать JSON', data.json_filename, '/api/v1/output-file/' + encodeURIComponent(data.json_download_id)]);
@@ -552,7 +555,20 @@ button#stop:disabled { color:#4b4217 !important; }
           a.textContent = label; a.href = href; a.target = '_blank'; a.rel = 'noopener';
           entry.links.appendChild(a);
         }
-        if (!links.length) entry.caption.textContent = '100% · Завершено, но имена выходных файлов не вернулись сервером.';
+        const saved = [];
+        const missing = [];
+        if (data.txt_filename && data.txt_download_id) saved.push('TXT');
+        else if (cfg.generate_txt) missing.push('TXT');
+        if (data.json_filename && data.json_download_id) saved.push('JSON');
+        else if (cfg.generate_json) missing.push('JSON');
+        const stageFailed = [data.text_llm?.status, data.meta?.timings?.text_llm?.status].includes('failed');
+        const notes = [];
+        if (stageFailed) notes.push('смысловая постобработка не выполнена');
+        if (saved.length) notes.push(`Сохранено: ${saved.join(', ')}${data.output_directory ? ' · ' + data.output_directory : ''}`);
+        if (missing.length) notes.push(`Не получено: ${missing.join(', ')}`);
+        if (!saved.length && !missing.length) notes.push('Сохранение файлов отключено');
+        const partial = stageFailed || missing.length > 0;
+        setState(entry, partial ? 'partial' : 'done', `${partial ? 'Частичный результат' : 'Анализ завершён'}. ${notes.join('. ')}.`);
         resolve();
       };
       xhr.onerror = () => { stopProgressPolling(entry); if (stopRequested) setState(entry, 'stopped', 'Остановлено пользователем'); else setState(entry, 'error', 'Ошибка сети: проверьте, что движок работает.'); resolve(); };

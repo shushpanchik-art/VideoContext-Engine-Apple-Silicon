@@ -23,3 +23,24 @@ assert.deepEqual(add('invalid\ninvalid'), {
   alert: 'Пропущено: неверных ссылок 2.', count: 0,
 });
 assert.deepEqual(add('  \n'), {alert: 'Вставьте хотя бы одну ссылку.', count: 0});
+
+const load = html.match(/      xhr\.onload = \(\) => \{\n[\s\S]*?(?=\n      xhr\.onerror)/);
+assert.ok(load, 'analysis response handler must be present');
+function complete(data, cfg, status = 200) {
+  const calls = [], entry = {caption: {}, links: {appendChild() {}}};
+  const ctxt = {cfg, entry, xhr: {status, responseText: JSON.stringify(data)},
+    stopProgressPolling() {}, stopRequested: false, resolve() {},
+    setState(_entry, ...args) {calls.push(args);}, document: {createElement() {return {};}}};
+  vm.runInNewContext(load[0] + '\n xhr.onload();', ctxt);
+  return calls.at(-1);
+}
+const both = {generate_txt: true, generate_json: true};
+const txt = {txt_filename: 'synthetic.txt', txt_download_id: 'a'};
+const json = {json_filename: 'synthetic.json', json_download_id: 'b'};
+assert.match(complete({...txt, ...json}, both)[1], /Сохранено: TXT, JSON/);
+assert.match(complete(txt, both)[1], /Не получено: JSON/);
+assert.match(complete({text_llm: {status: 'failed'}}, both)[1], /постобработка не выполнена/);
+assert.match(complete({...txt, meta: {timings: {text_llm: {status: 'failed'}}}}, both)[1], /постобработка не выполнена/);
+assert.match(complete({meta: {}}, {generate_txt: false, generate_json: false})[1], /Сохранение файлов отключено/);
+assert.equal(complete(null, both)[0], 'error');
+assert.equal(complete({detail: 'synthetic'}, both, 400)[0], 'error');
