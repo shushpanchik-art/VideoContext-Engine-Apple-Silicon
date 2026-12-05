@@ -8,14 +8,22 @@ ROOT="${VCE_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 APP="${VCE_APP:-/Applications/VideoContext Engine.app}"
 API="${VCE_API_URL:-http://127.0.0.1:7555}"
 VIDEO="${VCE_VIDEO:-$HOME/Downloads/NSR Specification/🔥 Новые модули NSR Specification автоматизация проектирования с ИИ 🔥.mp4}"
-PATCH_REF="${VCE_PATCH_REF:-main}"
+# All 12 hashes below are Git blobs from this reviewed, immutable cohort.
+DEFAULT_PATCH_REF="a07bf30e68254003344db2b3b287bf3214e602db"
+PATCH_REF="${VCE_PATCH_REF:-$DEFAULT_PATCH_REF}"
 BASE_URL="https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engine-Apple-Silicon/$PATCH_REF"
 SMOKE_SHA="dd33e2cba4988894e7142061bf5ec2d77f4cc655"
 PY="$ROOT/.venv/bin/python"
 LOG_PARENT="${VCE_OUT_PARENT:-$HOME/Downloads/VCE_forensic_runs_NSRSPEC_AB}"
 SKIP_AB="${VCE_SKIP_AB:-0}"
+VERIFY_ONLY=0
 
-usage() { echo "Usage: $0 [--root PATH] [--app PATH] [--api URL] [--video PATH] [--out-parent PATH] [--skip-ab]"; }
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+usage() {
+  echo "Usage: $0 [--root PATH] [--app PATH] [--api URL] [--video PATH] [--out-parent PATH] [--skip-ab] [--verify-only]"
+  echo "  --verify-only: verify the complete pinned cohort in a temporary directory; do not install or launch."
+  echo "  VCE_PATCH_REF: optional full lowercase commit SHA; all 12 reviewed blob hashes still must match."
+}
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root) [[ $# -ge 2 ]] || { echo "--root requires a path" >&2; exit 2; }; ROOT="$2"; shift 2 ;;
@@ -24,10 +32,12 @@ while [[ $# -gt 0 ]]; do
     --video) [[ $# -ge 2 ]] || { echo "--video requires a path" >&2; exit 2; }; VIDEO="$2"; shift 2 ;;
     --out-parent) [[ $# -ge 2 ]] || { echo "--out-parent requires a path" >&2; exit 2; }; LOG_PARENT="$2"; shift 2 ;;
     --skip-ab) SKIP_AB=1; shift ;;
+    --verify-only) VERIFY_ONLY=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+[[ "$PATCH_REF" =~ ^[0-9a-f]{40}$ ]] || fail "VCE_PATCH_REF: нужен полный SHA коммита (40 строчных hex-символов)."
 ROOT="$(cd "$ROOT" 2>/dev/null && pwd)" || { echo "Project root not found: $ROOT" >&2; exit 2; }
 PY="$ROOT/.venv/bin/python"
 STAMP="$(date '+%Y%m%d_%H%M%S')"
@@ -38,6 +48,7 @@ BACKUP="$HOME/Downloads/VCE_patch_backups_NSRSPEC_AB/$STAMP"
 PATCH_INSTALL_STARTED=0
 REGRESSION_TESTS_PASSED=0
 AB_STARTED=0
+LOG_STARTED=0
 MISSING_FILES=""
 FILES="
 VideoContextEngine_v3.19.py dc107c86c30d3dd6069d29251ec60fcbdae271ce
@@ -52,6 +63,26 @@ tools/bench/install_vce_mtmd_loader_fix.py 934739bd0b5f70dc26665adc115a181d36533
 vce_core/__init__.py 04afc9998ab40a0f5c70d0f5d05b0ce04fbd33bd
 vce_core/text_reconcile.py 4183c687e74eadfdecb22cda734487fa356c1731
 "
+
+# Keep the smoke script in the verified cohort even when analysis is skipped.
+SMOKE_REL="tools/bench/vce_llama_json_smoke_test.py"
+SMOKE_SOURCE="$STAGE/$SMOKE_REL"
+stage_file() {
+  local rel="$1" expected="$2" actual
+  mkdir -p "$STAGE/$(dirname "$rel")"
+  curl -fsSL "$BASE_URL/$rel" -o "$STAGE/$rel" || fail "Не удалось скачать $rel из $PATCH_REF."
+  actual="$(git hash-object --no-filters "$STAGE/$rel")"
+  [[ "$actual" == "$expected" ]] || fail "SHA mismatch для $rel: expected=$expected actual=$actual"
+}
+
+stage_cohort() {
+  local rel sha
+  while IFS=' ' read -r rel sha; do
+    [[ -n "$rel" ]] || continue
+    stage_file "$rel" "$sha"
+  done <<< "$FILES"
+  stage_file "$SMOKE_REL" "$SMOKE_SHA"
+}
 
 upload_patch_validation_logs() {
   [[ -d "$LOG_DIR" ]] || return 0
@@ -108,7 +139,7 @@ cleanup() {
       fi
     done <<< "$FILES"
   fi
-  if [[ "$AB_STARTED" != "1" && -d "$LOG_DIR" ]]; then
+  if [[ "$AB_STARTED" != "1" && "$LOG_STARTED" == "1" ]]; then
     if upload_patch_validation_logs; then
       :
     else
@@ -121,9 +152,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$LOG_DIR"
-exec > >(tee -a "$RUN_LOG") 2>&1
-printf 'PATCH_REF=%s\nPATCH_LOG=%s\n' "$PATCH_REF" "$RUN_LOG"
+command -v curl >/dev/null 2>&1 || fail "Не найден curl."
+command -v git >/dev/null 2>&1 || fail "Не найден git."
+if [[ "$VERIFY_ONLY" == "1" ]]; then
+  stage_cohort
+  printf 'PATCH_REF=%s\nPATCH_COHORT=VERIFIED\n' "$PATCH_REF"
+  exit 0
+fi
 
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || fail "Нужен macOS на Apple Silicon."
 [[ "$(git -C "$ROOT" rev-parse --is-inside-work-tree 2>/dev/null || true)" == true ]] || fail "Не найден Git checkout: $ROOT"
@@ -132,8 +167,6 @@ if [[ "$SKIP_AB" != "1" ]]; then
   [[ -f "$VIDEO" ]] || fail "Не найдено обязательное тестовое видео: $VIDEO"
   [[ -d "$APP" ]] || fail "Не найдено приложение: $APP"
 fi
-command -v curl >/dev/null 2>&1 || fail "Не найден curl."
-command -v git >/dev/null 2>&1 || fail "Не найден git."
 API_PIDS="$(/usr/sbin/lsof -nP -tiTCP:7555 -sTCP:LISTEN 2>/dev/null || true)"
 APP_PIDS="$(/usr/bin/pgrep -f "$APP/Contents/MacOS/" 2>/dev/null || true)"
 if [[ -n "$API_PIDS" || -n "$APP_PIDS" ]] || curl -fsS --max-time 2 "$API/openapi.json" >/dev/null 2>&1; then
@@ -153,19 +186,14 @@ while IFS=' ' read -r REL SHA; do
     [[ ! -e "$ROOT/$REL" ]] || fail "Новый путь уже занят локальным файлом: $REL"
     MISSING_FILES="${MISSING_FILES}|$REL|"
   fi
-  mkdir -p "$STAGE/$(dirname "$REL")"
-  curl -fsSL "$BASE_URL/$REL" -o "$STAGE/$REL"
-  ACTUAL="$(git -C "$ROOT" hash-object "$STAGE/$REL")"
-  [[ "$ACTUAL" == "$SHA" ]] || fail "SHA mismatch для $REL: expected=$SHA actual=$ACTUAL"
 done <<< "$FILES"
 
-SMOKE_SOURCE="$STAGE/tools/bench/vce_llama_json_smoke_test.py"
-if [[ "$SKIP_AB" != "1" ]]; then
-  mkdir -p "$(dirname "$SMOKE_SOURCE")"
-  curl -fsSL "$BASE_URL/tools/bench/vce_llama_json_smoke_test.py" -o "$SMOKE_SOURCE"
-  ACTUAL="$(git -C "$ROOT" hash-object "$SMOKE_SOURCE")"
-  [[ "$ACTUAL" == "$SMOKE_SHA" ]] || fail "SHA mismatch для tools/bench/vce_llama_json_smoke_test.py: expected=$SMOKE_SHA actual=$ACTUAL"
-fi
+# No persistent writes until every member of the cohort has passed verification.
+stage_cohort
+mkdir -p "$LOG_DIR"
+LOG_STARTED=1
+exec > >(tee -a "$RUN_LOG") 2>&1
+printf 'PATCH_REF=%s\nPATCH_COHORT=VERIFIED\nPATCH_LOG=%s\n' "$PATCH_REF" "$RUN_LOG"
 
 mkdir -p "$BACKUP"
 while IFS=' ' read -r REL SHA; do
@@ -200,7 +228,10 @@ fi
 
 printf '\n=== Full regression suite ===\n'
 "$PY" -m pytest -q tests
-"$PY" -m pytest -q "$ROOT/tools/bench/test_vce_llama_cpp_nsrspec_runner.py"
+# The fetched historical suite checks the installed code. Its installer-source
+# test describes the old launcher itself; the current launcher's own CI tests it.
+"$PY" -m pytest -q "$ROOT/tools/bench/test_vce_llama_cpp_nsrspec_runner.py" \
+  -k 'not test_patch_installer_manifest_does_not_depend_on_git_history'
 printf '\n=== Shell syntax ===\n'
 bash -n "$ROOT/tools/bench/vce_run_nsrspec_ab.command"
 bash -n "$ROOT/tools/bench/vce_run_nsrspec_llama_cpp.command"

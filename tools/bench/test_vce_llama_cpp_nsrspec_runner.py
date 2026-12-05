@@ -285,8 +285,8 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
             self.assertEqual(restored["future_private_setting"], "preserve")
 
     def test_patch_installer_manifest_does_not_depend_on_git_history(self):
-        self.assertIn('PATCH_REF="${VCE_PATCH_REF:-main}"', self.patch_installer)
-        self.assertNotIn("PATCH_COMMIT=", self.patch_installer)
+        self.assertRegex(self.patch_installer, r'(?m)^DEFAULT_PATCH_REF="[0-9a-f]{40}"$')
+        self.assertIn('PATCH_REF="${VCE_PATCH_REF:-$DEFAULT_PATCH_REF}"', self.patch_installer)
         manifest = self.patch_installer.split('FILES="\n', 1)[1].split('\n"\n', 1)[0]
         entries = {}
         for line in manifest.splitlines():
@@ -307,8 +307,12 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
             "vce_core/text_reconcile.py",
         })
         for path, expected_sha in entries.items():
-            current_sha = git_blob_sha(ROOT / path)
-            self.assertEqual(current_sha, expected_sha, path)
+            self.assertRegex(expected_sha, r"^[0-9a-f]{40}$", path)
+        self.assertRegex(self.patch_installer, r'(?m)^SMOKE_SHA="[0-9a-f]{40}"$')
+        self.assertIn('stage_file "$SMOKE_REL" "$SMOKE_SHA"', self.patch_installer)
+        install_flow = self.patch_installer.split("# Refuse to overwrite", 1)[1]
+        self.assertLess(install_flow.index("\nstage_cohort\n"), install_flow.index('mkdir -p "$BACKUP"'))
+        self.assertLess(install_flow.index("\nstage_cohort\n"), install_flow.index('PATCH_INSTALL_STARTED=1'))
         self.assertIn('exec /bin/bash "$ROOT/tools/bench/vce_patch_test_run_nsrspec_json.command" "$@"', self.legacy_patch_installer)
         self.assertNotIn("PATCH_COMMIT=", self.legacy_patch_installer)
         self.assertNotIn("/Users/", self.patch_installer)
