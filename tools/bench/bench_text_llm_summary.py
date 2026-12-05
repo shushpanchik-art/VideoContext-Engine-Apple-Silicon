@@ -21,6 +21,7 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -266,11 +267,14 @@ def github_token():
 
 def gh_request(method, url, token, obj=None):
     # Keep normal TLS certificate verification; curl uses the macOS system trust store.
+    if not token or any(ch in token for ch in "\r\n"):
+        raise ValueError("Invalid GitHub authorization token.")
+    headers = ("Authorization: Bearer " + token + "\n").encode("utf-8")
     cmd = [
         "curl",
+        "-q",  # Ignore user curl configuration for this authenticated request.
         "--silent",
         "--show-error",
-        "--location",
         "--request",
         method,
         "--connect-timeout",
@@ -280,7 +284,7 @@ def gh_request(method, url, token, obj=None):
         "--header",
         "Accept: application/vnd.github+json",
         "--header",
-        "Authorization: Bearer " + token,
+        "@-",
         "--header",
         "X-GitHub-Api-Version: 2022-11-28",
         "--header",
@@ -288,11 +292,17 @@ def gh_request(method, url, token, obj=None):
         "--write-out",
         "\\n__HTTP_STATUS__%{http_code}",
     ]
-    data = None
-    if obj is not None:
-        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        cmd += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
-    p = subprocess.run(cmd + [url], input=data, capture_output=True, timeout=50)
+    if obj is None:
+        p = subprocess.run(cmd + [url], input=headers, capture_output=True, timeout=50)
+    else:
+        # macOS/Linux: use an anonymous file descriptor for the JSON body so
+        # stdin can carry the authorization header without putting it in argv.
+        with tempfile.TemporaryFile() as payload:
+            payload.write(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+            payload.seek(0)
+            fd = payload.fileno()
+            cmd += ["--header", "Content-Type: application/json", "--data-binary", f"@/dev/fd/{fd}"]
+            p = subprocess.run(cmd + [url], input=headers, pass_fds=(fd,), capture_output=True, timeout=50)
     if p.returncode:
         raise RuntimeError(
             "GitHub HTTPS request failed via curl: " + p.stderr.decode("utf-8", errors="replace")[-1200:]

@@ -231,6 +231,25 @@ def format_text_llm_report():
         self.assertNotIn(b"video_basename", csv_bytes)
         self.assertNotIn(b"error", csv_bytes)
 
+    def test_github_auth_is_not_in_process_arguments(self):
+        import json
+        import os
+        import subprocess
+
+        def fake_run(argv, *, input, capture_output, timeout, pass_fds=()):
+            self.assertNotIn("test-token", " ".join(argv))
+            self.assertNotIn("--location", argv)
+            self.assertEqual(input, b"Authorization: Bearer test-token\n")
+            if pass_fds:
+                self.assertIn(f"@/dev/fd/{pass_fds[0]}", argv)
+                self.assertEqual(json.loads(os.read(pass_fds[0], 1024)), {"text": "тест"})
+            return subprocess.CompletedProcess(argv, 0, b'{}\n__HTTP_STATUS__200', b"")
+
+        with mock.patch.object(BENCH.subprocess, "run", side_effect=fake_run) as run:
+            self.assertEqual(BENCH.gh_request("GET", "https://api.github.com/", "test-token"), (200, {}))
+            self.assertEqual(BENCH.gh_request("PUT", "https://api.github.com/", "test-token", {"text": "тест"}), (200, {}))
+        self.assertEqual(run.call_count, 2)
+
     def test_benchmark_requires_explicit_inputs_and_upload_is_opt_in(self):
         source = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("/Users/", source)
