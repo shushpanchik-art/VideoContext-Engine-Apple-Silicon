@@ -55,6 +55,25 @@ class WatchdogListenerScopeTests(unittest.TestCase):
         self.assertEqual(watchdog.parse_listener_pids("p11\nf3\ntIPv4\nn*:7555\n", 7555, ("127.0.0.1",)), [11])
         self.assertEqual(watchdog.parse_listener_pids("p11\nf3\ntIPv6\nn*:7555\n", 7555, ("127.0.0.1",)), [])
 
+    def test_same_endpoint_multiple_owners_never_contribute_rss(self):
+        output = (
+            "p11\nf3\ntIPv4\nn127.0.0.1:7555\n"
+            "p13\nf3\ntIPv4\nn127.0.0.1:7555\n"
+        )
+        with self.subTest("live socket view"):
+            self.assertEqual(watchdog.parse_listener_pids(output, 7555, ("127.0.0.1",)), [])
+            shared_owner_two_families = (
+                "p11\nf3\ntIPv4\nn127.0.0.1:7555\nf4\ntIPv6\nn[::1]:7555\n"
+            )
+            self.assertEqual(watchdog.parse_listener_pids(
+                shared_owner_two_families, 7555, ("127.0.0.1", "::1")), [11])
+        with self.subTest("older persisted sample"), tempfile.TemporaryDirectory() as work:
+            log = Path(work) / "samples.jsonl"
+            log.write_text(json.dumps({"listener_pids": [11, 13], "processes": [
+                row(11, 1, 75, "candidate service"), row(13, 1, 700, "other owner"),
+            ]}) + "\n")
+            self.assertIsNone(watchdog.summarize_process_samples(log)["max_observed_rss_mib"])
+
     def test_remote_and_failed_listener_discovery_leave_no_process_peak(self):
         self.assertEqual(watchdog.local_listener_endpoint("https://localhost/"), (443, ("127.0.0.1", "::1")))
         self.assertEqual(watchdog.local_listener_endpoint("http://[::1]:7566/api"), (7566, ("::1",)))
