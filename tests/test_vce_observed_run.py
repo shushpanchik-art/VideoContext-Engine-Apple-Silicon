@@ -2,18 +2,68 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.vce_observed_run import (
     encode_form_value,
     flatten_timing_metrics,
     get_form_schema,
+    get_listener_pids,
     multipart_body,
+    process_snapshot,
     resolve_form_fields,
     validate_prompt_limits,
 )
 
 
 class ObservedRunHelpersTests(unittest.TestCase):
+    @patch("scripts.vce_observed_run.subprocess.run")
+    @patch("scripts.vce_observed_run.Path.exists", return_value=True)
+    def test_process_metrics_follow_the_selected_local_port(self, _exists, run):
+        def run_stub(command, **kwargs):
+            if command[0] == "/usr/sbin/lsof":
+                # The other listener is only a decoy. Never feed its PID to ps.
+                run_stdout = "755\n" if "-tiTCP:7555" in command else "902\n902\n"
+            else:
+                self.assertEqual(command[:3], ["/bin/ps", "-p", "902"])
+                run_stdout = "12.2 2048 00:09"
+            return type("Result", (), {"stdout": run_stdout})()
+
+        run.side_effect = run_stub
+        pids = get_listener_pids("http://127.0.0.1:9020/test")
+        self.assertEqual(run.call_args.args[0],
+                         ["/usr/sbin/lsof", "-nP", "-tiTCP:9020", "-sTCP:LISTEN"])
+        self.assertEqual(pids, [902])
+        self.assertEqual(process_snapshot(pids),
+                         [{"pid": 902, "cpu_percent": 12.2, "rss_kb": 2048,
+                           "rss_mib": 2.0, "elapsed": "00:09"}])
+
+    @patch("scripts.vce_observed_run.subprocess.run")
+    @patch("scripts.vce_observed_run.Path.exists", return_value=True)
+    def test_loopback_address_variants_and_http_default_ports(self, _exists, run):
+        run.return_value.stdout = "101"
+        for url, port in (
+            ("http://127.0.0.1:7555", 7555),
+            ("http://127.2.0.1:9080", 9080),
+            ("http://localhost", 80),
+            ("https://[::1]", 443),
+            ("http://[::1]:8123", 8123),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(get_listener_pids(url), [101])
+                self.assertIn(f"-tiTCP:{port}", run.call_args.args[0])
+
+    @patch("scripts.vce_observed_run.subprocess.run")
+    @patch("scripts.vce_observed_run.Path.exists", return_value=True)
+    def test_remote_or_invalid_endpoint_does_not_sample_local_processes(self, _exists, run):
+        for url in ("https://example.invalid:7555", "http://192.0.2.25:7555",
+                    "http://[2001:db8::1]:7555", "http://localhost.example.invalid:7555",
+                    "http://localhost:not-a-port", "http://localhost:0",
+                    "http://[::1", "file://localhost"):
+            with self.subTest(url=url):
+                self.assertEqual(process_snapshot(get_listener_pids(url)), [])
+        run.assert_not_called()
+
     def test_form_value_encoding(self):
         self.assertEqual(encode_form_value(True), "true")
         self.assertEqual(encode_form_value(False), "false")
