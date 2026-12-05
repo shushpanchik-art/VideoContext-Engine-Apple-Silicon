@@ -6,8 +6,10 @@ GPU power is system-wide evidence; it does not prove per-operator execution on M
 """
 from __future__ import annotations
 import argparse, datetime as dt, json, os, platform, re, shutil, signal, subprocess, sys, threading, time, urllib.request
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 
 DEFAULT_SETTINGS = Path.home() / "VideoContext-Engine/videocontext_settings.json"
@@ -36,7 +38,7 @@ def capture(argv: list[str], timeout: float = 8.0) -> tuple[int | None, str, str
         return None, "", repr(exc)
 
 
-def parse_process_table_output(output: str) -> list[dict[str, Any]]:
+def parse_process_table_output(output: str, *, with_start: bool = False) -> list[dict[str, Any]]:
     """Parse macOS ps output with dot OR comma CPU decimal separators."""
     found = []
     for line in output.splitlines():
@@ -49,42 +51,100 @@ def parse_process_table_output(output: str) -> list[dict[str, Any]]:
             pid, ppid, rss_kb = int(pid_s), int(ppid_s), int(rss_s)
         except ValueError:
             continue
+        started_at = None
+        if with_start:
+            parts = command.split(None, 5)  # C-locale ps lstart is five fields
+            if len(parts) != 6:
+                continue
+            started_at, command = " ".join(parts[:5]), parts[5]
         found.append({"pid": pid, "ppid": ppid, "cpu_percent": cpu, "rss_kb": rss_kb,
-                      "rss_mib": round(rss_kb / 1024, 1), "elapsed": elapsed, "command": command[:1200]})
+                      "rss_mib": round(rss_kb / 1024, 1), "elapsed": elapsed, "command": command[:1200],
+                      "process_started_at": started_at})
     return found
 
 
 def process_table() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    rc, out, err = capture(["/bin/ps", "-axo", "pid=,ppid=,%cpu=,rss=,etime=,command="], timeout=4)
-    rows = parse_process_table_output(out) if rc == 0 else []
+    rc, out, err = capture(["/usr/bin/env", "LC_ALL=C", "/bin/ps", "-axo",
+                            "pid=,ppid=,%cpu=,rss=,etime=,lstart=,command="], timeout=4)
+    rows = parse_process_table_output(out, with_start=True) if rc == 0 else []
     return rows, {"returncode": rc, "rows_parsed": len(rows), "stderr": err[:1000], "sample_prefix": out[:500] if not rows else ""}
 
 
-def pids_listening(port: int) -> list[int]:
-    rc, out, _ = capture(["/usr/sbin/lsof", "-nP", f"-tiTCP:{port}", "-sTCP:LISTEN"], timeout=3)
-    if rc not in (0, 1):
-        return []
-    return sorted({int(token) for token in out.split() if token.isdigit()})
+def local_listener_endpoint(api_url: str) -> tuple[int, tuple[str, ...]] | None:
+    """Only a loopback API gives this watchdog a defensible local socket scope."""
+    try:
+        target = urlsplit(api_url)
+        if target.scheme not in {"http", "https"}:
+            return None
+        port = target.port if target.port is not None else {"http": 80, "https": 443}[target.scheme]
+        if target.hostname == "localhost":
+            return port, ("127.0.0.1", "::1")
+        address = ip_address(target.hostname or "")
+        if address.is_loopback:
+            return port, (str(address),)
+    except ValueError:
+        pass
+    return None
+
+
+def parse_listener_pids(output: str, port: int, addresses: tuple[str, ...]) -> list[int]:
+    """Use lsof's machine fields; do not guess from a process name or another binding."""
+    candidates: dict[str, set[int]] = {address: set() for address in addresses}
+    pid, family = None, None
+    for line in output.splitlines():
+        field, value = line[:1], line[1:]
+        if field == "p":
+            pid, family = int(value) if value.isdigit() else None, None
+        elif field == "f":
+            family = None
+        elif field == "t":
+            family = {"IPv4": 4, "IPv6": 6}.get(value)
+        elif field == "n" and pid is not None and family is not None:
+            address, _, socket_port = value.rpartition(":")
+            if socket_port != str(port):
+                continue
+            address = address.strip("[]")
+            for target, pids in candidates.items():
+                target_ip = ip_address(target)
+                wildcard = "0.0.0.0" if family == 4 else "::"
+                if target_ip.version == family and address in {target, "*", wildcard}:
+                    pids.add(pid)
+    matched = [group for group in candidates.values() if group]
+    # localhost may route to either family. If the owners disagree, report no
+    # process RSS rather than adding together unrelated applications.
+    return sorted(matched[0]) if matched and all(group == matched[0] for group in matched) else []
+
+
+def pids_listening(endpoint: tuple[int, tuple[str, ...]]) -> list[int]:
+    port, addresses = endpoint
+    rc, out, _ = capture(["/usr/sbin/lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpftn"], timeout=3)
+    return parse_listener_pids(out, port, addresses) if rc == 0 else []
 
 
 def select_processes(rows: list[dict[str, Any]], roots: set[int]) -> list[dict[str, Any]]:
     by_pid = {row["pid"]: row for row in rows}
-    selected = set(roots)
-    changed = True
-    while changed:
-        changed = False
-        for row in rows:
-            if row["ppid"] in selected and row["pid"] not in selected:
-                selected.add(row["pid"])
-                changed = True
+    selected = set(roots) & by_pid.keys()
+    children: dict[int, list[int]] = {}
     for row in rows:
-        if re.search(r"VideoContext|uvicorn|mlx_vlm|mlx-whisper|videocontext", row.get("command", ""), re.I):
-            selected.add(row["pid"])
-    return [by_pid[pid] for pid in sorted(selected) if pid in by_pid]
+        children.setdefault(row["ppid"], []).append(row["pid"])
+    pending = list(selected)
+    while pending:
+        for pid in children.get(pending.pop(), ()):
+            if pid not in selected:
+                selected.add(pid)
+                pending.append(pid)
+    return [by_pid[pid] for pid in sorted(selected)]
+
+
+def current_process_sample(endpoint: tuple[int, tuple[str, ...]] | None) -> tuple[list[int], list[dict[str, Any]], dict[str, Any]]:
+    active = pids_listening(endpoint) if endpoint is not None else []
+    rows, diag = process_table()
+    selected = select_processes(rows, set(active))
+    return active, selected, diag
 
 
 def summarize_process_samples(path: Path) -> dict[str, Any]:
-    by_pid: dict[int, dict[str, Any]] = {}
+    by_process: dict[tuple[int, str | None], dict[str, Any]] = {}
     count = invalid = 0
     if path.exists():
         for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -94,21 +154,27 @@ def summarize_process_samples(path: Path) -> dict[str, Any]:
                 invalid += 1
                 continue
             count += 1
-            for proc in record.get("processes", []):
-                pid = proc.get("pid")
-                if not isinstance(pid, int):
-                    continue
-                info = by_pid.setdefault(pid, {"pid": pid, "command": proc.get("command"), "max_rss_mib": 0.0, "max_cpu_percent": 0.0, "sample_count": 0})
+            # Apply the same current-listener rules to saved samples, including
+            # older records that may contain unrelated name-matched processes.
+            selected = select_processes(record.get("processes", []), set(record.get("listener_pids", [])))
+            for proc in selected:
+                pid = proc["pid"]
+                started_at = proc.get("process_started_at")
+                info = by_process.setdefault((pid, started_at), {"pid": pid, "process_started_at": started_at,
+                    "command": proc.get("command"), "max_rss_mib": 0.0, "max_cpu_percent": 0.0, "sample_count": 0})
                 info["sample_count"] += 1
-                info["max_rss_mib"] = max(info["max_rss_mib"], float(proc.get("rss_mib") or 0))
+                rss_mib = float(proc.get("rss_mib") or 0)
+                if rss_mib > info["max_rss_mib"]:
+                    info["max_rss_mib"] = rss_mib
+                    info["command"] = proc.get("command")
                 info["max_cpu_percent"] = max(info["max_cpu_percent"], float(proc.get("cpu_percent") or 0))
-                if proc.get("command"):
-                    info["command"] = proc["command"]
-    ranked = sorted(by_pid.values(), key=lambda x: x["max_rss_mib"], reverse=True)
+    ranked = sorted(by_process.values(), key=lambda x: x["max_rss_mib"], reverse=True)
     return {"sample_records": count, "invalid_jsonl_records": invalid, "processes_ranked_by_max_rss": ranked,
             "max_observed_rss_mib": ranked[0]["max_rss_mib"] if ranked else None,
             "max_observed_rss_pid": ranked[0]["pid"] if ranked else None,
-            "note": "Maximum across processes selected by ps polling; RSS is not total unified-memory or Metal allocation."}
+            "max_observed_rss_process_started_at": ranked[0]["process_started_at"] if ranked else None,
+            "note": "Maximum sampled RSS of one process in the current local API listener tree. "
+                    "It excludes other processes and is not total unified-memory or Metal allocation."}
 
 
 def memory_sample() -> dict[str, Any]:
@@ -441,8 +507,7 @@ def main() -> int:
               "sample_stacks": args.sample_stacks, "vmmap": args.vmmap,
               "note": "The observer may apply selected backend/profile settings through the local UI API; the launcher restores the original settings snapshot after the run."}
     (out / "watchdog_config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    port_match = re.search(r":(\d+)(?:/|$)", args.api_url.rstrip("/"))
-    port = int(port_match.group(1)) if port_match else 7555
+    endpoint = local_listener_endpoint(args.api_url)
     cmd = [sys.executable, str(runner), "--video", str(video), "--settings", str(settings),
            "--api-url", args.api_url, "--out-root", str(out / "observed_runs"),
            "--interval", str(max(0.5, args.interval)),
@@ -469,15 +534,12 @@ def main() -> int:
     reader.start()
     start = time.monotonic()
     next_memory, next_map, next_stack, next_power = start, start + 8, start + 15, start
-    roots: set[int] = set()
     interrupted = False
     try:
         while child.poll() is None:
             elapsed = round(time.monotonic() - start, 3)
-            active = pids_listening(port)
-            roots.update(active)
-            rows, ps_diag = process_table()
-            selected = select_processes(rows, roots | set(active))
+            active, selected, ps_diag = current_process_sample(endpoint)
+            roots = sorted(set(active) & {row["pid"] for row in selected})
             append_jsonl(ps_debug_path, {"at": now(), "elapsed_seconds": elapsed, **ps_diag})
             append_jsonl(process_path, {"at": now(), "elapsed_seconds": elapsed, "listener_pids": active, "processes": selected})
             if time.monotonic() >= next_memory:
@@ -496,14 +558,12 @@ def main() -> int:
                     append_jsonl(power_path, {"at": now(), "elapsed_seconds": elapsed, "status": pow_mode, "detail": "No command available"})
                     next_power = time.monotonic() + 60
             if args.vmmap and time.monotonic() >= next_map:
-                for pid in sorted(roots):
-                    if any(r.get("pid") == pid for r in selected):
-                        append_jsonl(mapping_path, save_vmmap(pid, out, elapsed))
+                for pid in roots:
+                    append_jsonl(mapping_path, save_vmmap(pid, out, elapsed))
                 next_map = time.monotonic() + 30
             if args.sample_stacks and time.monotonic() >= next_stack:
-                for pid in sorted(roots):
-                    if any(r.get("pid") == pid for r in selected):
-                        append_jsonl(stack_path, save_stack(pid, out, elapsed))
+                for pid in roots:
+                    append_jsonl(stack_path, save_stack(pid, out, elapsed))
                 next_stack = time.monotonic() + 30
             time.sleep(max(0.5, args.interval))
     except KeyboardInterrupt:

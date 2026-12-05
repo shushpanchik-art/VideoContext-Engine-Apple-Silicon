@@ -35,8 +35,8 @@ class ProcessParserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "process_samples.jsonl"
             records = [
-                {"elapsed_seconds": 1, "processes": [{"pid": 10, "rss_mib": 100.0, "cpu_percent": 1.0, "command": "python server.py"}]},
-                {"elapsed_seconds": 2, "processes": [{"pid": 10, "rss_mib": 200.0, "cpu_percent": 2.0, "command": "python server.py"}]},
+                {"elapsed_seconds": 1, "listener_pids": [10], "processes": [{"pid": 10, "ppid": 1, "rss_mib": 100.0, "cpu_percent": 1.0, "command": "python server.py"}]},
+                {"elapsed_seconds": 2, "listener_pids": [10], "processes": [{"pid": 10, "ppid": 1, "rss_mib": 200.0, "cpu_percent": 2.0, "command": "python server.py"}]},
             ]
             path.write_text("".join(json.dumps(x) + "\n" for x in records), encoding="utf-8")
             summary = watchdog.summarize_process_samples(path)
