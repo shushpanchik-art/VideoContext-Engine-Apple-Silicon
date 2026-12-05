@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -211,13 +212,29 @@ def multipart_body(fields: dict[str, Any], video_path: Path, boundary: str, job_
     return b"".join(chunks)
 
 
-def get_listener_pids() -> list[int]:
+def get_listener_pids(api_url: str = DEFAULT_API) -> list[int]:
+    """Only attribute local PIDs to an HTTP(S) loopback endpoint."""
+    try:
+        url = urllib.parse.urlsplit(api_url)
+        if url.scheme not in ("http", "https") or not url.hostname:
+            return []
+        host = url.hostname.rstrip(".")
+        if host != "localhost" and not ipaddress.ip_address(host).is_loopback:
+            return []
+        port = url.port
+    except ValueError:
+        return []
+    if port is None:
+        port = 443 if url.scheme == "https" else 80
+    if port == 0:
+        return []
+
     lsof = "/usr/sbin/lsof"
     if not Path(lsof).exists():
         return []
     try:
         result = subprocess.run(
-            [lsof, "-nP", "-tiTCP:7555", "-sTCP:LISTEN"],
+            [lsof, "-nP", f"-tiTCP:{port}", "-sTCP:LISTEN"],
             capture_output=True, text=True, timeout=3, check=False,
         )
         pids = []
@@ -477,7 +494,7 @@ def main() -> int:
     body = multipart_body(fields_for_upload, video, boundary, job_id)
     log_path = find_log(args.server_log)
     log_offset = log_path.stat().st_size if log_path else 0
-    pids = get_listener_pids()
+    pids = get_listener_pids(args.api_url)
     video_duration = ffprobe_duration(video)
     started_at = now_iso()
     started_mono = time.monotonic()
@@ -549,7 +566,7 @@ def main() -> int:
     print("\n=== Preflight passed; uploading video now ===")
     print(f"Source: {video}")
     print(f"Size: {metadata['video_mib']} MiB; duration: {video_duration if video_duration is not None else 'unknown'} s")
-    print(f"Server PID(s): {pids or 'not found by lsof'}")
+    print(f"Server PID(s): {pids or 'local listener unavailable for this API URL'}")
     print(f"Server log: {log_path or 'not found; progress/resource monitoring still enabled'}")
     print("Настройки отправки сверены с активным GET /api/v1/ui-settings.")
     print("Длинные visual_user_prompt/summary_user_prompt не отправляются повторно; VCE использует активные сохранённые промпты.")
@@ -597,7 +614,7 @@ def main() -> int:
                     pct = progress_data.get("progress", progress_data.get("percent"))
                     print(f"[{elapsed:7.1f}s] progress={pct!s:>5} {message if message is not None else key[:240]}")
                     last_progress_key = key
-            pids_now = get_listener_pids()
+            pids_now = get_listener_pids(args.api_url)
             sample: dict[str, Any] = {
                 "observed_at": observed,
                 "elapsed_seconds": round(elapsed, 3),
