@@ -1022,7 +1022,19 @@ class VLMProvider:
         pass
 
 
+def _vce_report_vlm_retry(metadata, original_sizes, effective_sizes):
+    """Report dimensions of the images actually accepted by a successful retry."""
+    if metadata is not None and list(original_sizes) != list(effective_sizes):
+        metadata.update(
+            reason="metal_oom_retry",
+            requested_image_sizes=[list(size) for size in original_sizes],
+            effective_image_sizes=[list(size) for size in effective_sizes],
+        )
+
+
 class MLXEngine(VLMProvider):
+    _supports_vlm_retry_metadata = True
+
     def __init__(self):
         super().__init__()
         self.model = None
@@ -1075,6 +1087,8 @@ class MLXEngine(VLMProvider):
         images: List[Image.Image],
         prompt: str,
         max_tokens: int,
+        *,
+        retry_metadata=None,
     ) -> str:
         if not self.model:
             raise RuntimeError("The MLX VLM model is not loaded.")
@@ -1128,6 +1142,7 @@ class MLXEngine(VLMProvider):
                         temp=0.0,
                     )
                     print(f"✅ VLM восстановился на разрешении до {retry_side}px.")
+                    _vce_report_vlm_retry(retry_metadata, original_sizes, [image.size for image in retry_images])
                     retry_succeeded = True
                     break
                 except Exception as retry_error:
@@ -4256,7 +4271,7 @@ def _vce_resize_image_max_edge(image, max_edge):
         return image
 
 
-def _vce_describe_scene_with_memory_fallback(vlm_engine, images, prompt, max_tokens):
+def _vce_describe_scene_with_memory_fallback(vlm_engine, images, prompt, max_tokens, *, retry_metadata=None):
     """Attempt normal inference first; shrink inputs only after a real Metal OOM.
 
     After all bounded retries fail, return a valid JSON sentinel. The scene loop
@@ -4265,8 +4280,10 @@ def _vce_describe_scene_with_memory_fallback(vlm_engine, images, prompt, max_tok
     """
     original_images = list(images or [])
     requested_tokens = max(64, int(max_tokens or 512))
+    call_options = ({"retry_metadata": retry_metadata} if retry_metadata is not None
+                    and getattr(vlm_engine, "_supports_vlm_retry_metadata", False) else {})
     try:
-        return vlm_engine.describe_scene(original_images, prompt, max_tokens=requested_tokens)
+        return vlm_engine.describe_scene(original_images, prompt, max_tokens=requested_tokens, **call_options)
     except Exception as exc:
         if not _vce_is_metal_memory_error(exc):
             raise
@@ -4318,7 +4335,10 @@ def _vce_describe_scene_with_memory_fallback(vlm_engine, images, prompt, max_tok
         seen.add(signature)
         _vce_clear_metal_memory_caches()
         try:
-            result = vlm_engine.describe_scene(resized, prompt, max_tokens=int(token_limit))
+            result = vlm_engine.describe_scene(resized, prompt, max_tokens=int(token_limit), **call_options)
+            if retry_metadata is not None:
+                effective = retry_metadata.get("effective_image_sizes") or [getattr(image, "size", ()) for image in resized]
+                _vce_report_vlm_retry(retry_metadata, [getattr(image, "size", ()) for image in original_images], effective)
             print(f"✅ [VLM memory guard] Recovery succeeded at {label}.")
             return result
         except Exception as retry_exc:
@@ -5228,6 +5248,7 @@ async def analyze_video(
                     ffmpeg_scene_ocr_text = ""
                     visual_tags: Dict[str, Any] = {}
                     emotion_info_scene: Dict[str, Any] = {}
+                    visual_memory_recovery = {}
 
                     if run_vlm or enable_apple_ocr or (enable_ffmpeg_ocr and ffmpeg_ocr_available):
                         effective_keyframes = _vce_adaptive_keyframe_limit(scene, keyframes_per_scene) if enable_adaptive_keyframes else keyframes_per_scene
@@ -5332,6 +5353,7 @@ async def analyze_video(
                                         images,
                                         full_visual_prompt,
                                         vlm_max_tokens_scene,
+                                        retry_metadata=visual_memory_recovery,
                                     )
                                 t_vlm_end = time.time()
                                 vlm_infer_time += t_vlm_end - t_vlm_start
@@ -5367,6 +5389,7 @@ async def analyze_video(
                             "ocr_text": scene_ocr_text,
                             "ffmpeg_ocr_text": ffmpeg_scene_ocr_text,
                             "visual_tags": visual_tags,
+                            **({"vlm_memory_recovery": visual_memory_recovery} if visual_memory_recovery else {}),
                             "emotion": emotion_info_scene,
                         }
                     )
