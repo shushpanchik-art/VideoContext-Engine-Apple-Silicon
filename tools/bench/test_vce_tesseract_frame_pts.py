@@ -68,6 +68,46 @@ class TesseractTimingContractTest(unittest.TestCase):
         }])
 
 
+    def test_native_ocr_route_has_no_new_probe_or_scene_gate(self):
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args)
+            vf = args[args.index("-vf") + 1]
+            path = Path(vf.split("metadata=mode=print:file=", 1)[1].strip("'"))
+            path.write_text("frame:0 pts:0 pts_time:0.0\nlavfi.ocr.text=Native test\n")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        env = engine_functions(run, backend="ffmpeg-filter")
+        env["_vce_which_binary"] = {"ffmpeg": "/fake/ffmpeg"}.get
+        records, reason = env["_vce_run_ffmpeg_ocr"]("/synthetic-source.mkv", 1, 1)
+        self.assertEqual(reason, "")
+        self.assertEqual(calls[0][0], "/fake/ffmpeg")
+        self.assertNotIn("-stats_mux_pre", calls[0])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(env["_vce_verified_ffmpeg_scene_records"](records, None, [], True), (records, ""))
+        self.assertEqual(records, [{"time": 0.0, "text": "Native test", "confidence": None}])
+
+    def test_missing_ffprobe_warns_and_does_not_run_unverified_ocr(self):
+        def no_process(*args, **kwargs):
+            self.fail("no subprocess should run without the FFprobe prerequisite")
+        env = engine_functions(no_process)
+        env["_vce_which_binary"] = {"ffmpeg": "/fake/ffmpeg", "ffprobe": None, "tesseract": "ocr-stub"}.get
+        records, warning = env["_vce_run_ffmpeg_ocr"]("/synthetic-source.mkv", 1)
+        self.assertEqual(records, [])
+        self.assertIn("не удалось подтвердить шкалу исходных кадров", warning)
+        self.assertIn("FFprobe не найден", warning)
+
+    def test_scene_gate_allows_exact_ordinary_range_but_not_fast_or_clock_mismatch(self):
+        env = engine_functions(subprocess.run)
+        row = {"time": 1.4, "source_pts": 1400, "source_time_base": "1/1000", "source_frame_index": 7}
+        clock = {"fps": 5.0, "aligned": True, "decoded_frames": 15, "max_drift": 0.0}
+        scenes = [{"start": 0.0, "end": 1.4}, {"start": 1.4, "end": 2.4}]
+        gate = env["_vce_verified_ffmpeg_scene_records"]
+        self.assertEqual(gate([row], clock, scenes, False), ([row], ""))
+        self.assertEqual(gate([row], clock, scenes, True)[0], [])
+        self.assertEqual(gate([dict(row, time=.9)], clock, scenes, False)[0], [])
+        self.assertEqual(gate([row], clock, [{"start": 0.0, "end": 1.4}], False)[0], [])
+
+
 @unittest.skipUnless(FFMPEG and FFPROBE, "local FFmpeg and FFprobe required")
 class TesseractFramePtsTest(unittest.TestCase):
     @classmethod
@@ -226,33 +266,6 @@ class TesseractFramePtsTest(unittest.TestCase):
         self.assertGreater(len(self.ocr_hashes), len(records))
         self.assert_mapping("identical", [0, 900, 2400], [0.0, 0.9, 2.4])
         self.assertEqual(len(set(self.ocr_hashes)), 1)
-
-    def test_native_ocr_route_has_no_new_probe_or_scene_gate(self):
-        calls = []
-        def run(args, **kwargs):
-            calls.append(args)
-            vf = args[args.index("-vf") + 1]
-            path = Path(vf.split("metadata=mode=print:file=", 1)[1].strip("'"))
-            path.write_text("frame:0 pts:0 pts_time:0.0\nlavfi.ocr.text=Native test\n")
-            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        env = engine_functions(run, backend="ffmpeg-filter")
-        records, reason = env["_vce_run_ffmpeg_ocr"](str(self.media["vfr"]), 1, 1)
-        self.assertEqual(reason, "")
-        self.assertEqual(calls[0][0], FFMPEG)
-        self.assertNotIn("-stats_mux_pre", calls[0])
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(env["_vce_verified_ffmpeg_scene_records"](records, None, [], True), (records, ""))
-        self.assertEqual(records, [{"time": 0.0, "text": "Native test", "confidence": None}])
-
-    def test_missing_ffprobe_warns_and_does_not_run_unverified_ocr(self):
-        def no_process(*args, **kwargs):
-            self.fail("no subprocess should run without the FFprobe prerequisite")
-        env = engine_functions(no_process)
-        env["_vce_which_binary"] = {"ffmpeg": FFMPEG, "ffprobe": None, "tesseract": "ocr-stub"}.get
-        records, warning = env["_vce_run_ffmpeg_ocr"](str(self.media["cfr"]), 1)
-        self.assertEqual(records, [])
-        self.assertIn("не удалось подтвердить шкалу исходных кадров", warning)
-        self.assertIn("FFprobe не найден", warning)
 
     def test_mismatched_images_or_input_pts_fail_before_tesseract(self):
         def delete_image(work):

@@ -4870,9 +4870,9 @@ async def analyze_video(
 
         set_job_progress(job_id, "detect_scenes", None, "Определяем границы сцен", indeterminate=True, stage_index=1, stage_count=6)
         print("1️⃣ Detecting scenes...")
-        ffmpeg_ocr_backend, _, ffmpeg_ocr_reason = _vce_detect_ffmpeg_ocr_backend()
-        ffmpeg_ocr_available = ffmpeg_ocr_backend != "unavailable"
-        tesseract_scene_clock = ({} if enable_ffmpeg_ocr and ffmpeg_ocr_backend == "tesseract-cli"
+        ffmpeg_ocr_available, ffmpeg_ocr_reason = _vce_ffmpeg_ocr_capability()
+        # The witness is read-only, and only the standalone OCR route uses it.
+        tesseract_scene_clock = ({} if enable_ffmpeg_ocr and ffmpeg_ocr_available
                                  and not enable_fast_scene_detection else None)
         scene_detection_started = time.perf_counter()
         apple_ocr_seconds = 0.0
@@ -5722,8 +5722,8 @@ async def analyze_video(
                 "requested": enable_ffmpeg_ocr,
                 "available": ffmpeg_ocr_available,
                 "interval_seconds": ffmpeg_ocr_interval,
-                "workers": ffmpeg_ocr_workers,
-                "backend": _vce_detect_ffmpeg_ocr_backend()[0],
+            "workers": ffmpeg_ocr_workers,
+            "backend": _vce_detect_ffmpeg_ocr_backend()[0],
                 "sample_count": len(ffmpeg_ocr_records),
                 "scene_eligible_sample_count": len(ffmpeg_scene_records),
                 "frame_times": _vce_ffmpeg_ocr_frame_times(ffmpeg_ocr_records),
