@@ -633,6 +633,8 @@ fi
 # Restore even if either analysis failed; the trap retries restoration on an early exit.
 restore_settings || fail "Не удалось восстановить исходные API-настройки. Проверь settings_restore_report.json и videocontext_settings.json."
 
+note "Упаковка и Dropbox upload выполняются в EXIT-trap при любом коде завершения."
+
 "$PY" - "$OUT_ROOT/ab_summary.json" "$RUN1_EXIT" "$RUN2_EXIT" "$MTMD_INSTALLER_BLOB_SHA" "$MTMD_PREFLIGHT_EXIT" "$VIDEO" "$RUN2_DIAGNOSTIC" "$OUT_ROOT/run1_mlx_metal" "$OUT_ROOT/run2_llama_cpp_metal" <<'PY'
 import json
 import sys
@@ -684,14 +686,9 @@ data = {
 }
 Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 print(json.dumps(data, ensure_ascii=False))
+if preflight_exit_code != 0:
+    raise SystemExit(42)
+if not data["comparison_result_valid"]:
+    print("Сравнение не зачтено; см. ab_summary.json.", file=sys.stderr)
+    raise SystemExit(1)
 PY
-
-note "Упаковка и Dropbox upload выполняются в EXIT-trap при любом коде завершения."
-
-if [[ "$MTMD_PREFLIGHT_EXIT" -ne 0 ]]; then
-  exit 42
-fi
-if [[ "$RUN1_EXIT" -eq 0 && "$RUN2_EXIT" -eq 0 ]]; then
-  exit 0
-fi
-exit 1
