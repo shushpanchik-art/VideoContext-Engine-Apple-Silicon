@@ -1031,7 +1031,8 @@ class MLXEngine(VLMProvider):
         self._generate_fn = None
 
     def load_model(self, model_path: str):
-        if self.model is not None and self.current_model_path == model_path:
+        if (self.model is not None and self.processor is not None and self.config is not None
+                and callable(self._generate_fn) and self.current_model_path == model_path):
             print(f"🍎 [MLX] VLM model already loaded : {model_path}")
             self.last_load_time = 0.0
             return
@@ -1052,14 +1053,15 @@ class MLXEngine(VLMProvider):
             from mlx_vlm import load, generate
             from mlx_vlm.utils import load_config
 
-            self.model = None
-            self.processor = None
-            self.config = None
-            gc.collect()
+            self.unload_model()
+            self.last_load_time = 0.0
 
-            self.model, self.processor = load(model_path, trust_remote_code=True)
-            self.config = load_config(model_path)
-            self._generate_fn = generate
+            model, processor = load(model_path, trust_remote_code=True)
+            config = load_config(model_path)
+            if model is None or processor is None or config is None or not callable(generate):
+                raise RuntimeError("MLX VLM loader returned an incomplete model bundle.")
+            # Publish all members and the matching key only after every step succeeds.
+            self.model, self.processor, self.config, self._generate_fn = model, processor, config, generate
             self.current_model_path = model_path
             self.last_load_time = time.time() - t0
             print(f"✅ [MLX] VLM loaded in {self.last_load_time:.2f}s")
@@ -1145,6 +1147,7 @@ class MLXEngine(VLMProvider):
         self.model = None
         self.processor = None
         self.config = None
+        self._generate_fn = None
         self.current_model_path = None
         gc.collect()
 
