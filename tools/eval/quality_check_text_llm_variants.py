@@ -452,7 +452,9 @@ def quality_run(output, source_segments, scene_ids, evidence, metric_run, profil
             sid = int(item.get("scene_id"))
         except (TypeError, ValueError):
             continue
-        tval = item.get("time") or item.get("timestamp")
+        tval = item.get("time")
+        if tval is None or tval == "":
+            tval = item.get("timestamp")
         parsed = parse_seconds(tval)
         if parsed is None:
             missing_times.append(sid)
@@ -529,7 +531,7 @@ def quality_run(output, source_segments, scene_ids, evidence, metric_run, profil
 
     scene_coverage = len(expected & enrichment_id_set) / len(expected) if expected else 1.0
     key_point_scene_coverage = len(expected & key_point_id_set) / len(expected) if expected else 1.0
-    point_timestamps_present = 1.0 if not key_points else max(0.0, (len(key_points) - len(set(missing_times))) / len(key_points))
+    point_timestamps_present = 1.0 if not key_points else max(0.0, (len(key_points) - len(missing_times)) / len(key_points))
     # Score is a screening heuristic. Gate issues override a high score.
     completeness_score = 30.0 * scene_coverage * point_timestamps_present
     structure_score = 15.0 if json_valid and not missing_fields and not invalid_key_point_ids and not invalid_enrichment_ids else 5.0
