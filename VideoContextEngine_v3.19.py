@@ -1766,6 +1766,51 @@ def _union_duration(intervals: List[tuple]) -> float:
             current_start, current_end = interval_start, interval_end
     total += current_end - current_start
     return max(0.0, total)
+_VCE_QUARANTINED_PREFETCH = None
+
+
+def _vce_prefetch_available():
+    worker = _VCE_QUARANTINED_PREFETCH
+    return worker is None or not worker.is_alive()
+
+
+async def _vce_wait_for_prefetch(result_queue, cancel_event, stop, timeout=30.0):
+    """Stay cancellable if the decoder does not publish to the queue."""
+    import queue
+    deadline = time.monotonic() + timeout
+    while True:
+        if cancel_event.is_set():
+            stop.set()
+            raise HTTPException(409, "Распознавание остановлено пользователем")
+        try:
+            return result_queue.get_nowait()
+        except queue.Empty:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stop.set()
+                raise HTTPException(504, detail={"reason": "frame_prefetch_deadline"})
+            await asyncio.sleep(min(remaining, 0.05))
+
+
+def _vce_defer_prefetch_cleanup(worker, url_directory, owned_source):
+    """Keep source ownership with a stalled native decoder, not the completed request."""
+    import threading
+    global _VCE_QUARANTINED_PREFETCH
+    _VCE_QUARANTINED_PREFETCH = worker
+
+    def drain():
+        worker.join()
+        try:
+            if url_directory is not None:
+                url_directory.cleanup()
+            if owned_source:
+                Path(owned_source).unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"[VCE prefetch cleanup] Deferred removal failed: {exc!r}", flush=True)
+
+    threading.Thread(target=drain, name="VCE-PrefetchDeferredCleanup", daemon=True).start()
+
+
 def _vce_start_bounded_keyframe_prefetch(
     video_path: str,
     scenes: List[Dict[str, Any]],
@@ -1836,7 +1881,9 @@ def _vce_start_bounded_keyframe_prefetch(
         name="VCE-KeyframePrefetch",
         daemon=True,
     )
+    global _VCE_QUARANTINED_PREFETCH
     worker.start()
+    _VCE_QUARANTINED_PREFETCH = worker
     return result_queue, stop_event, worker, stats
 
 
@@ -5193,7 +5240,7 @@ async def analyze_video(
                 _vce_frame_prefetch_stop = None
                 _vce_frame_prefetch_thread = None
                 _vce_frame_prefetch_stats = {"worker_seconds": 0.0, "wait_seconds": 0.0, "fallback_count": 0}
-                if not skip_visual and run_vlm:
+                if not skip_visual and run_vlm and _vce_prefetch_available():
                     (
                         _vce_frame_prefetch_queue,
                         _vce_frame_prefetch_stop,
@@ -5254,7 +5301,9 @@ async def analyze_video(
                         effective_keyframes = _vce_adaptive_keyframe_limit(scene, keyframes_per_scene) if enable_adaptive_keyframes else keyframes_per_scene
                         if _vce_frame_prefetch_queue is not None:
                             _vce_pf_wait_started = time.perf_counter()
-                            _vce_pf_scene_index, _vce_pf_keyframes, _vce_pf_error = _vce_frame_prefetch_queue.get()
+                            _vce_pf_scene_index, _vce_pf_keyframes, _vce_pf_error = await _vce_wait_for_prefetch(
+                                _vce_frame_prefetch_queue, cancel_event, _vce_frame_prefetch_stop,
+                            )
                             _vce_frame_prefetch_stats["wait_seconds"] += time.perf_counter() - _vce_pf_wait_started
                             if _vce_pf_scene_index is None:
                                 # Producer ended early; fall back synchronously for this and subsequent scenes.
@@ -6015,13 +6064,7 @@ async def analyze_video(
         _vce_pf_thread = locals().get('_vce_frame_prefetch_thread')
         if _vce_pf_thread is not None and _vce_pf_thread.is_alive():
             await asyncio.to_thread(_vce_pf_thread.join, 2.0)
-        # VCE bounded keyframe prefetch cleanup: stop and join before deleting temp_path.
-        _vce_pf_stop = locals().get("_vce_frame_prefetch_stop")
-        if _vce_pf_stop is not None:
-            _vce_pf_stop.set()
-        _vce_pf_worker = locals().get("_vce_frame_prefetch_thread")
-        if _vce_pf_worker is not None:
-            _vce_pf_worker.join()
+        stuck_prefetch = _vce_pf_thread is not None and _vce_pf_thread.is_alive()
         # VCE parallel ASR cleanup: do not delete the source while Whisper's worker reads it.
         _vce_pending_whisper_task = locals().get("_vce_whisper_task")
         if _vce_pending_whisper_task is not None:
@@ -6036,7 +6079,9 @@ async def analyze_video(
                 # OpenCV may already have released the capture after a read failure.
                 pass
         CANCEL_EVENTS.pop(job_id, None)
-        if owns_temp_path and temp_path and os.path.exists(temp_path):
+        if stuck_prefetch:
+            _vce_defer_prefetch_cleanup(_vce_pf_thread, None, temp_path if owns_temp_path else None)
+        elif owns_temp_path and temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
         for _vce_diagnostic_variable, _vce_diagnostic_token in reversed(_vce_diagnostic_tokens):
             _vce_diagnostic_variable.reset(_vce_diagnostic_token)
