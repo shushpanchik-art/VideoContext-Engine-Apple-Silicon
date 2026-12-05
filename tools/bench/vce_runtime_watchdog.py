@@ -110,9 +110,10 @@ def parse_listener_pids(output: str, port: int, addresses: tuple[str, ...]) -> l
                 if target_ip.version == family and address in {target, "*", wildcard}:
                     pids.add(pid)
     matched = [group for group in candidates.values() if group]
-    # localhost may route to either family. If the owners disagree, report no
-    # process RSS rather than adding together unrelated applications.
-    return sorted(matched[0]) if matched and all(group == matched[0] for group in matched) else []
+    # Even one address may have multiple listening PIDs. Attribute RSS
+    # only when every matching address identifies the same single owner.
+    return sorted(matched[0]) if matched and len(matched[0]) == 1 and all(
+        group == matched[0] for group in matched) else []
 
 
 def pids_listening(endpoint: tuple[int, tuple[str, ...]]) -> list[int]:
@@ -122,8 +123,10 @@ def pids_listening(endpoint: tuple[int, tuple[str, ...]]) -> list[int]:
 
 
 def select_processes(rows: list[dict[str, Any]], roots: set[int]) -> list[dict[str, Any]]:
+    if len(roots) != 1:
+        return []
     by_pid = {row["pid"]: row for row in rows}
-    selected = set(roots) & by_pid.keys()
+    selected = roots & by_pid.keys()
     children: dict[int, list[int]] = {}
     for row in rows:
         children.setdefault(row["ppid"], []).append(row["pid"])
@@ -174,7 +177,7 @@ def summarize_process_samples(path: Path) -> dict[str, Any]:
             "max_observed_rss_pid": ranked[0]["pid"] if ranked else None,
             "max_observed_rss_process_started_at": ranked[0]["process_started_at"] if ranked else None,
             "note": "Maximum sampled RSS of one process in the current local API listener tree. "
-                    "It excludes other processes and is not total unified-memory or Metal allocation."}
+                    "Missing or ambiguous ownership is not attributed. This is not total unified-memory or Metal allocation."}
 
 
 def memory_sample() -> dict[str, Any]:
