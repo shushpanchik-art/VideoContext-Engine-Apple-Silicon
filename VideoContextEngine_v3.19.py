@@ -2166,8 +2166,6 @@ def _text_llm_parse_json(raw: str) -> Dict[str, Any]:
             "text": text_value.strip()[:700],
             "evidence": _text_llm_normalize_list(item.get("evidence"), 6),
         })
-        if len(clean_points) >= max(1, int(setting("text_llm_max_key_points", 18))):
-            break
     payload["key_points"] = clean_points
 
     clean_entities = []
@@ -2355,7 +2353,6 @@ def run_text_llm_postprocess(
 
         summary_min_words = max(0, int(setting("text_llm_summary_min_words", 50)))
         summary_max_words = max(summary_min_words, int(setting("text_llm_summary_max_words", 90)))
-        max_key_points = max(1, int(setting("text_llm_max_key_points", 18)))
         max_topics = max(1, int(setting("text_llm_max_topics", 15)))
         domain_instructions = _vce_domain_profile_instructions()
         instruction = (
@@ -2376,7 +2373,8 @@ def run_text_llm_postprocess(
                             "в аудио, и то, что показано на экране. "
             "Разделяй утверждения по источникам: не приписывай аудио визуальному ряду, OCR — речи, "
             "а наличие интерфейсного окна не считай доказательством результата операции без подтверждения. "
-                            f"Key_points: максимум {max_key_points} коротких аналитических тезисов, обычно до 30 слов. "
+                            "Key_points: короткие подтверждённые аналитические тезисы, обычно до 30 слов каждый. "
+                            "Охватывай всю запись, включая поздние самостоятельные факты. "
                             "Не копируй длинные OCR-строки или обрывки транскрипта. Не дублируй смысл между "
                             "соседними сценами: выделяй конкретное изменение, этап, атрибут, функцию или результат, "
                             "только если он подтверждён сценой. "
@@ -2614,8 +2612,17 @@ def run_text_llm_postprocess(
                 pass
 
 
-def format_text_llm_report(payload: Dict[str, Any]) -> str:
-    lines = ["", "=" * 56, "СМЫСЛОВОЙ АНАЛИЗ И СТРУКТУРИРОВАНИЕ (Qwen3.5-9B-MLX-4bit)", "=" * 56]
+def format_text_llm_report(payload: Dict[str, Any], *, backend: str = "", model: str = "") -> str:
+    title = "СМЫСЛОВОЙ АНАЛИЗ И СТРУКТУРИРОВАНИЕ"
+    backend_label = {
+        VCE_INFERENCE_BACKEND_LLAMA_CPP: "llama.cpp",
+        VCE_INFERENCE_BACKEND_MLX: "MLX",
+    }.get(backend)
+    model_label = " ".join(str(model or "").split()).replace(chr(92), "/").rstrip("/").rsplit("/", 1)[-1]
+    labels = [value for value in (backend_label, model_label) if value]
+    if labels:
+        title += " (" + " · ".join(labels) + ")"
+    lines = ["", "=" * 56, title, "=" * 56]
     if payload.get("executive_summary"):
         lines.extend(["", "КРАТКОЕ РЕЗЮМЕ", payload["executive_summary"]])
     if payload.get("topics"):
@@ -3641,12 +3648,16 @@ def _vce_probe_audio_stream(media_path: str) -> tuple[bool | None, str]:
             )
             if proc.returncode == 0:
                 payload = json.loads(proc.stdout or "{}")
-                streams = payload.get("streams") or []
-                if streams:
+                streams = payload.get("streams") if isinstance(payload, dict) else None
+                if streams == []:
+                    return False, "Аудиопоток не обнаружен: ffprobe вернул пустой список audio streams."
+                if (isinstance(streams, list) and streams
+                        and all(isinstance(item, dict) and item.get("codec_type") == "audio" for item in streams)):
                     codec = str(streams[0].get("codec_name") or "unknown")
                     return True, f"Аудиопоток обнаружен (кодек: {codec})."
-                return False, "Аудиопоток не обнаружен: ffprobe вернул пустой список audio streams."
-            last_error = (proc.stderr or "").strip()[-500:]
+                last_error = "ffprobe не вернул корректный список audio streams."
+            else:
+                last_error = (proc.stderr or "").strip()[-500:]
         except Exception as exc:
             last_error = str(exc)[:500]
 
@@ -5468,7 +5479,9 @@ async def analyze_video(
         )
 
         if text_llm_result:
-            text_report_content += format_text_llm_report(text_llm_result)
+            text_report_content += format_text_llm_report(
+                text_llm_result, backend=inference_backend, model=text_llm_model
+            )
 
         txt_output_name = None
         txt_download_id = None
@@ -5606,17 +5619,6 @@ async def analyze_video(
         json_payload["txt_download_id"] = txt_download_id
         json_payload["json_download_id"] = None
         json_payload["output_directory"] = str(output_directory.resolve())
-        if generate_json:
-            json_output_name = f"{sanitize_filename(source_name)}_context.json"
-            json_payload["json_filename"] = json_output_name
-            json_download_id = secrets.token_urlsafe(24)
-            json_payload["json_download_id"] = json_download_id
-            json_path = str((output_directory / json_output_name).resolve())
-            with open(json_path, "w", encoding="utf-8") as json_file:
-                json.dump(json_payload, json_file, ensure_ascii=False, indent=2)
-                json_file.write("\n")
-            OUTPUT_FILE_REGISTRY[json_download_id] = (Path(json_path), json_output_name)
-
         text_llm_backend_info = (
             _vce_request_diagnostics(VCE_BACKEND_DIAGNOSTICS).get("text_llm")
             or _vce_request_diagnostics(VCE_MLX_RUNTIME_DIAGNOSTICS).get("text_llm")
@@ -5642,6 +5644,18 @@ async def analyze_video(
             "runtime": _vce_public_runtime_summary(text_llm_backend_info),
             "error": text_llm_error or None,
         }
+
+        if generate_json:
+            json_output_name = f"{sanitize_filename(source_name)}_context.json"
+            json_payload["json_filename"] = json_output_name
+            json_download_id = secrets.token_urlsafe(24)
+            json_payload["json_download_id"] = json_download_id
+            json_path = str((output_directory / json_output_name).resolve())
+            with open(json_path, "w", encoding="utf-8") as json_file:
+                json.dump(json_payload, json_file, ensure_ascii=False, indent=2)
+                json_file.write("\n")
+            OUTPUT_FILE_REGISTRY[json_download_id] = (Path(json_path), json_output_name)
+
         set_job_progress(
             job_id, "completed", 100, "TXT/JSON сформированы; обработка завершена", stage_index=6, stage_count=6, status="done", indeterminate=False
         )
