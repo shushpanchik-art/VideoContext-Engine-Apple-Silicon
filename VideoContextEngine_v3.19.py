@@ -774,7 +774,7 @@ def set_job_progress(
         "phase": str(phase),
         "status": status,
         "percent": round(max(0.0, min(current_percent, 100.0)), 1),
-        "indeterminate": False,
+        "indeterminate": bool(indeterminate and percent is None and status == "running"),
         "progress_dynamic": bool(dynamic and status == "running"),
         "progress_start_percent": round(max(0.0, min(lo, 100.0)), 2),
         "progress_end_percent": round(max(0.0, min(hi, 100.0)), 2),
@@ -3323,7 +3323,10 @@ async def get_video_job_progress(job_id: str):
     response["elapsed_seconds"] = round(max(0.0, now - float(item.get("started_at", now))), 1)
     phase_elapsed = max(0.0, now - float(item.get("phase_started_at", now)))
     pct = float(item.get("percent", 0.0) or 0.0)
-    if item.get("status") == "running" and item.get("progress_dynamic"):
+    # Real stage counters resolve an explicitly unknown progress state.
+    unknown = bool(item.get("indeterminate") and item.get("status") == "running"
+                   and response.get("stage_percent") is None)
+    if item.get("status") == "running" and item.get("progress_dynamic") and not unknown:
         lo = float(item.get("progress_start_percent", pct))
         hi = float(item.get("progress_end_percent", lo))
         expected = max(1.0, float(item.get("progress_expected_seconds", 20.0)))
@@ -3350,8 +3353,8 @@ async def get_video_job_progress(job_id: str):
         pct = max(float(item.get("last_reported_percent", 0.0) or 0.0), pct)
         JOB_PROGRESS[job_id]["last_reported_percent"] = round(max(0.0, min(pct, 99.8)), 1)
     response["percent"] = round(max(0.0, min(pct, 100.0)), 1)
-    response["indeterminate"] = False
-    response["progress_kind"] = "weighted_estimate"
+    response["indeterminate"] = unknown
+    response["progress_kind"] = "indeterminate" if unknown else "weighted_estimate"
     return response
 
 @app.get("/favicon.ico", include_in_schema=False)
