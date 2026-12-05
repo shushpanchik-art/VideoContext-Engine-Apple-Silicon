@@ -3213,7 +3213,9 @@ async def save_ui_settings(payload: Dict[str, Any]):
             if not isinstance(value, str) or value not in {"generic", "nsrspec"}:
                 raise HTTPException(422, "Недопустимый доменный профиль")
         elif key == "runtime_profile":
-            if not isinstance(value, str) or value not in VCE_RUNTIME_PROFILES:
+            if not isinstance(value, str):
+                raise HTTPException(422, "Недопустимый профиль выполнения")
+            if value not in VCE_RUNTIME_PROFILES:
                 raise HTTPException(422, "Недопустимый профиль выполнения")
         elif key == "ram_mode":
             if not isinstance(value, str) or value not in {"ram-", "ram+"}:
