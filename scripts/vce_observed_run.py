@@ -48,7 +48,6 @@ SAFETY_OVERRIDES = {
     "generate_json": False,
     "response_format": "json",
     "enable_stage_timing": True,
-    "enable_mlx_whisper": True,
     "text_llm_enabled": True,
 }
 
