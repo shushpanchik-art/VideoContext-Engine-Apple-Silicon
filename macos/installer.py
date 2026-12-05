@@ -33,38 +33,48 @@ def output(*args):
 
 def carry_overlay(old, project):
     explicit = os.environ.get("VCE_LANGUAGE_BUNDLE")
-    overlay = Path(explicit) if explicit else old / OVERLAY
-    if explicit or overlay.is_file():
-        shutil.copyfile(overlay, project / OVERLAY)
+    old_overlay = old / OVERLAY
+    new_overlay = Path(explicit) if explicit else old_overlay
+    if explicit or new_overlay.is_file():
+        shutil.copyfile(new_overlay, project / OVERLAY)
     if not (old / ".git").exists():
         return
     git = ["git", "-C", old]
     # Recognise the previous installer's generated edits by content. A marker
     # in a file is insufficient: it can coexist with unrelated local edits.
     changed = set(output(*git, "diff", "--name-only", "HEAD").splitlines())
-    if BUNDLE in changed and overlay.is_file() and (old / BUNDLE).is_file():
-        if overlay.read_bytes() == (old / BUNDLE).read_bytes():
+    if BUNDLE in changed and old_overlay.is_file() and (old / BUNDLE).is_file():
+        if old_overlay.read_bytes() == (old / BUNDLE).read_bytes():
             changed.remove(BUNDLE)
     if not changed:
         return
     if changed - {ENGINE, UI}:
         raise ValueError(f"Локальные изменения в {old}. Сохраните их перед обновлением.")
     with tempfile.TemporaryDirectory() as tmp:
-        archive = (overlay.read_bytes() if overlay.is_file() else
+        archive = (old_overlay.read_bytes() if old_overlay.is_file() else
                    subprocess.check_output([*git, "show", "HEAD:" + BUNDLE]))
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
             source = tar.extractfile("patch_vce_recognition_languages.py").read()
         patch = Path(tmp) / "language.py"
         patch.write_bytes(source)
         language = load_module(patch)
-        stop = load_module(project / "patches/patch_vce_stop_and_mps.py")
-        for name, lang_fn, stop_fn in ((ENGINE, language.patch_engine, stop.patch_engine),
-                                       (UI, language.patch_ui, stop.patch_ui)):
+        stop_path = "patches/patch_vce_stop_and_mps.py"
+        stop_blob = subprocess.run([*git, "show", "HEAD:" + stop_path],
+                                   capture_output=True, check=False)
+        stop = None
+        if stop_blob.returncode == 0:
+            stop_file = Path(tmp) / "stop.py"
+            stop_file.write_bytes(stop_blob.stdout)
+            stop = load_module(stop_file)
+        for name, lang_fn in ((ENGINE, language.patch_engine), (UI, language.patch_ui)):
             if name in changed:
                 base = subprocess.check_output([*git, "show", "HEAD:" + name]).decode()
                 generated = lang_fn(base)
                 actual = (old / name).read_text()
-                if actual != generated and actual != stop_fn(generated):
+                if actual == generated:
+                    continue
+                stop_fn = (stop.patch_engine if name == ENGINE else stop.patch_ui) if stop else None
+                if stop_fn is None or actual != stop_fn(generated):
                     raise ValueError(f"Локальная версия {old / name} отличается от языкового патча.")
 
 

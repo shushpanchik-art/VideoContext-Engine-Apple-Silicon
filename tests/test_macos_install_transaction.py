@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = "VideoContext Engine.app"
@@ -37,6 +38,99 @@ def write(path, body):
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class OverlayProvenanceTests(unittest.TestCase):
+    OVERLAY = ".vce-language-overlay.tar.gz"
+    STOP_RECIPE = "patches/patch_vce_stop_and_mps.py"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.old = self.root / "old"
+        self.project = self.root / "staged"
+        self.old.mkdir()
+        self.project.mkdir()
+        self.git("init", "-q")
+        for name in (ENGINE, UI):
+            (self.old / name).write_text("base")
+        self.archive(self.old / BUNDLE, "-bundled")
+        self.recipe(self.old / self.STOP_RECIPE, "-old-stop")
+        self.git("add", ".")
+        self.git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        self.archive(self.old / self.OVERLAY, "-old-language")
+        shutil.copyfile(self.old / self.OVERLAY, self.old / BUNDLE)
+        self.carry = runpy.run_path(str(ROOT / "macos/installer.py"))["carry_overlay"]
+        self.env = patch.dict(os.environ)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        os.environ.pop("VCE_LANGUAGE_BUNDLE", None)
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.old, *args], check=True, capture_output=True)
+
+    @staticmethod
+    def transformations(suffix):
+        return (f"def patch_engine(text): return text + {suffix!r}\n"
+                f"def patch_ui(text): return text + {suffix!r}\n")
+
+    def archive(self, path, suffix):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.transformations(suffix).encode()
+        with tarfile.open(path, "w:gz") as tar:
+            member = tarfile.TarInfo("patch_vce_recognition_languages.py")
+            member.size = len(payload)
+            tar.addfile(member, io.BytesIO(payload))
+
+    def recipe(self, path, suffix):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.transformations(suffix))
+
+    def old_generated_files(self, text):
+        for name in (ENGINE, UI):
+            (self.old / name).write_text(text)
+
+    def assert_carry(self, source, rejected=False):
+        tracked = (ENGINE, UI, BUNDLE, self.OVERLAY, self.STOP_RECIPE)
+        before = {name: (self.old / name).read_bytes() for name in tracked}
+        if rejected:
+            with self.assertRaisesRegex(ValueError, "отличается от языкового патча"):
+                self.carry(self.old, self.project)
+        else:
+            self.carry(self.old, self.project)
+        self.assertEqual((self.project / self.OVERLAY).read_bytes(), source.read_bytes())
+        self.assertEqual({name: (self.old / name).read_bytes() for name in tracked}, before)
+
+    def test_carries_same_archive_without_rewriting_old_bytes(self):
+        self.old_generated_files("base-old-language")
+        self.recipe(self.project / self.STOP_RECIPE, "-old-stop")
+        self.assert_carry(self.old / self.OVERLAY)
+
+    def test_validates_with_old_archive_and_stages_the_explicit_new_archive(self):
+        self.old_generated_files("base-old-language")
+        self.recipe(self.project / self.STOP_RECIPE, "-old-stop")
+        next_overlay = self.root / "new.tar.gz"
+        self.archive(next_overlay, "-new-language")
+        os.environ["VCE_LANGUAGE_BUNDLE"] = str(next_overlay)
+        # Exercise old generated engine/UI independently of the tracked bundle difference.
+        self.git("restore", "--", BUNDLE)
+        self.assert_carry(next_overlay)
+        # A previous installer may also have rewritten the tracked bundle with the old overlay.
+        shutil.copyfile(self.old / self.OVERLAY, self.old / BUNDLE)
+        self.assert_carry(next_overlay)
+
+    def test_validates_against_the_historical_stop_recipe_not_the_candidate(self):
+        self.old_generated_files("base-old-language-old-stop")
+        self.recipe(self.project / self.STOP_RECIPE, "-new-stop")
+        self.assert_carry(self.old / self.OVERLAY)
+
+    def test_manual_edit_is_refused_without_rewriting_the_old_project(self):
+        self.old_generated_files("base-old-language")
+        (self.old / UI).write_text("base-old-language-manual")
+        self.recipe(self.project / self.STOP_RECIPE, "-old-stop")
+        self.assert_carry(self.old / self.OVERLAY, rejected=True)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Mac filesystem and native lsof contract")
