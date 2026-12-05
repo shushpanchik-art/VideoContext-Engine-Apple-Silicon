@@ -220,6 +220,17 @@ def format_text_llm_report():
         }
         self.assertEqual(BENCH.select_comparison_profile(matrix), "B_fast_summary")
 
+    def test_public_aggregate_csv_has_no_per_run_data_or_non_numeric_values(self):
+        csv_bytes = BENCH.aggregate_csv_bytes({
+            "baseline": {"runs": 3, "successful_runs": 2, "total_seconds_median": 12.5,
+                         "output_tokens_median": "private",
+                         "error": "private error", "video_basename": "private input"},
+        })
+        self.assertIn(b"baseline,3,2,12.5", csv_bytes)
+        self.assertNotIn(b"private", csv_bytes)
+        self.assertNotIn(b"video_basename", csv_bytes)
+        self.assertNotIn(b"error", csv_bytes)
+
     def test_benchmark_requires_explicit_inputs_and_upload_is_opt_in(self):
         source = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("/Users/", source)
