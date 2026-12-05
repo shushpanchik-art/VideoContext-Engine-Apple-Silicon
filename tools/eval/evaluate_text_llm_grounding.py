@@ -493,7 +493,14 @@ def build_report(source_doc: dict[str, Any], outputs_doc: dict[str, Any],
                 if stage_name == "finalized_output" and run.get("finalized_output_available") is False:
                     continue
                 output = run.get(output_key)
-                if stage_name == "raw_model_output" and not isinstance(output, dict):
+                if not isinstance(output, dict):
+                    if stage_name == "finalized_output":
+                        warning = (
+                            f"{variant} iteration {run.get('iteration')}: finalized output is absent "
+                            "or is not a JSON object; this run was not evaluated."
+                        )
+                        if warning not in report["output_provenance_warnings"]:
+                            report["output_provenance_warnings"].append(warning)
                     continue
                 claims = [
                     evaluate_claim(claim, by_scene, all_evidence, min_token_recall)

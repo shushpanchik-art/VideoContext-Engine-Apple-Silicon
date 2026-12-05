@@ -70,6 +70,27 @@ def make_docs():
 
 
 class TextLLMGroundingTests(unittest.TestCase):
+    def test_unavailable_finalized_result_is_not_a_successful_run(self):
+        source, outputs = make_docs()
+        runs = outputs["outputs_by_variant"]["fixture_variant"]
+        runs.extend([{"iteration": 2, "output": None}, {"iteration": 3, "output": []}])
+        report = grounding.build_report(source, outputs)
+        finalized = report["variants"]["fixture_variant"]
+        self.assertEqual([r["iteration"] for r in finalized["runs"]], [1])
+        warnings = report["output_provenance_warnings"]
+        self.assertTrue(any("iteration 2" in s and "finalized" in s for s in warnings))
+        self.assertTrue(any("iteration 3" in s and "finalized" in s for s in warnings))
+
+    def test_missing_finalized_result_does_not_hide_valid_raw_stage(self):
+        source, outputs = make_docs()
+        runs = outputs["outputs_by_variant"]["fixture_variant"]
+        runs[:] = [{"iteration": 1, "output": None}]
+        with self.assertRaisesRegex(RuntimeError, "No usable variant runs"):
+            grounding.build_report(source, outputs)
+        runs[0]["raw_model_output"] = {"executive_summary": "Export image."}
+        report = grounding.build_report(source, outputs)
+        self.assertEqual(set(report["variants"]), {"fixture_variant [raw model output]"})
+
     def test_matching_russian_claim_gets_scene_evidence_pointer(self):
         source, outputs = make_docs()
         report = grounding.build_report(source, outputs, 0.25)
