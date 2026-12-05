@@ -1956,6 +1956,28 @@ def clean_raw_visual_text(raw: str) -> str:
     return text.strip()
 
 
+def _vce_fallback_summary_excerpt(context_log: str) -> str:
+    """Return a bounded evidence excerpt without presenting it as a complete summary."""
+    budget = 2000
+    if len(context_log) <= budget:
+        return context_log
+    header = "[Неполный фрагмент исходных сцен: сводка без VLM не формировалась.]\n"
+    gap = "\n[Средняя часть опущена; полный исходный контекст в данных анализа.]\n"
+    remain = budget - len(header) - len(gap)
+    front = remain // 2
+    back = remain - front
+    first = context_log[:front]
+    last = context_log[-back:]
+    # Retain whole boundary scenes where doing so retains useful material.
+    end = first.rfind("\n")
+    begin = last.find("\n")
+    if end >= front // 2:
+        first = first[:end]
+    if 0 <= begin < back // 2:
+        last = last[begin + 1:]
+    return header + first + gap + last
+
+
 def clean_raw_summary_text(raw: str) -> str:
     if not raw:
         return ""
@@ -5455,7 +5477,7 @@ async def analyze_video(
                         else:
                             global_summary_text = clean_raw_summary_text(raw_summary)
                     else:
-                        global_summary_text = context_log[:2000]
+                        global_summary_text = _vce_fallback_summary_excerpt(context_log)
 
                 set_job_progress(job_id, "release_models", 81, "Освобождаем память и готовим результат", stage_index=5, stage_count=6)
                 cap.release()
