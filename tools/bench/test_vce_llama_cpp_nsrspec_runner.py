@@ -811,6 +811,28 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         self.assertIn("invalid JSON", verdict["error_text"])
         self.assertTrue(any("Traceback" in line for line in verdict["evidence_lines"]))
 
+    def test_observer_rejects_http_200_without_a_complete_analysis_envelope(self):
+        invalid = (
+            {}, {"_response_parse_error": "invalid JSON"}, [],
+            {"meta": None, "segments": []},
+            {"meta": {"scene_count": 1}, "segments": []},
+            {"meta": {"scene_count": False}, "segments": []},
+            {"meta": {"scene_count": 0}, "segments": [], "detail": "invalid request"},
+        )
+        for payload in invalid:
+            with self.subTest(payload=payload):
+                verdict = _OBSERVER.classify_backend_failure(200, payload)
+                self.assertEqual(verdict["code"], "INVALID_ANALYSIS_RESPONSE")
+
+    def test_observer_accepts_consistent_analysis_including_zero_scenes(self):
+        for segments in ([], [{"start": 0.0}]):
+            with self.subTest(segments=segments):
+                payload = {"meta": {"scene_count": len(segments)}, "segments": segments}
+                self.assertEqual(_OBSERVER.classify_backend_failure(200, payload)["code"], "PASS")
+
+    def test_observer_timing_report_handles_non_object_params(self):
+        _OBSERVER.print_timing_summary({"meta": {"params": None}}, 200, 0.1)
+
     def test_observer_returns_nonzero_for_text_llm_failure(self):
         self.assertIn('if failure_verdict["code"] != "PASS":', self.observer)
         self.assertIn('print("VERDICT=" + failure_verdict["code"])', self.observer)
