@@ -5,6 +5,8 @@ on:
     paths:
       - "patches/archive/patch_vce_url_batch_ingestion.py"
       - "tests/test_vce_url_batch_ingestion.py"
+      - "tests/test_vce_url_batch_ui.cjs"
+      - "videocontext_web_ui.html"
       - ".github/workflows/url-batch-ingestion-tests.yml"
   push:
     branches:
@@ -12,6 +14,8 @@ on:
     paths:
       - "patches/archive/patch_vce_url_batch_ingestion.py"
       - "tests/test_vce_url_batch_ingestion.py"
+      - "tests/test_vce_url_batch_ui.cjs"
+      - "videocontext_web_ui.html"
       - ".github/workflows/url-batch-ingestion-tests.yml"
 
 jobs:
@@ -26,3 +30,5 @@ jobs:
         run: python patches/archive/patch_vce_url_batch_ingestion.py --self-test
       - name: Regression tests
         run: python -m unittest tests/test_vce_url_batch_ingestion.py -v
+      - name: URL queue UI regression
+        run: node tests/test_vce_url_batch_ui.cjs

@@ -390,11 +390,13 @@ button#stop:disabled { color:#4b4217 !important; }
     if (!lines.length) { setAlert('Вставьте хотя бы одну ссылку.'); return; }
     const existing = new Set(queue.filter(x => x.url).map(x => x.url));
     let addedCount = 0;
+    let invalidCount = 0;
+    let duplicateCount = 0;
     for (const line of lines) {
       try {
         const url = normalizeVideoUrl(line);
         if (existing.has(url)) {
-          setAlert('Повторная ссылка пропущена: ' + url);
+          duplicateCount++;
           continue;
         }
         existing.add(url);
@@ -412,13 +414,18 @@ button#stop:disabled { color:#4b4217 !important; }
         makeRow(entry);
         setState(entry, 'queued', 'Ссылка добавлена в очередь');
         addedCount++;
-      } catch (error) {
-        setAlert('Некорректная ссылка пропущена: ' + line + ' (' + error.message + ')');
+      } catch (_) {
+        invalidCount++;
       }
     }
     urlInput.value = '';
     refresh();
-    if (addedCount) setAlert('Добавлено ссылок в очередь: ' + addedCount);
+    const addedMessage = addedCount ? 'Добавлено ссылок в очередь: ' + addedCount : '';
+    const skipped = [];
+    if (invalidCount) skipped.push('неверных ссылок ' + invalidCount);
+    if (duplicateCount) skipped.push('повторов ' + duplicateCount);
+    const skippedMessage = skipped.length ? 'Пропущено: ' + skipped.join(', ') + '.' : '';
+    setAlert([addedMessage, skippedMessage].filter(Boolean).join('. '));
   }
 
   choose.addEventListener('click', pickLocalVideos);
