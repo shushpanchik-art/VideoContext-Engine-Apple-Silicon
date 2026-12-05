@@ -3650,12 +3650,16 @@ def _vce_probe_audio_stream(media_path: str) -> tuple[bool | None, str]:
             )
             if proc.returncode == 0:
                 payload = json.loads(proc.stdout or "{}")
-                streams = payload.get("streams") or []
-                if streams:
+                streams = payload.get("streams") if isinstance(payload, dict) else None
+                if streams == []:
+                    return False, "Аудиопоток не обнаружен: ffprobe вернул пустой список audio streams."
+                if (isinstance(streams, list) and streams
+                        and all(isinstance(item, dict) and item.get("codec_type") == "audio" for item in streams)):
                     codec = str(streams[0].get("codec_name") or "unknown")
                     return True, f"Аудиопоток обнаружен (кодек: {codec})."
-                return False, "Аудиопоток не обнаружен: ffprobe вернул пустой список audio streams."
-            last_error = (proc.stderr or "").strip()[-500:]
+                last_error = "ffprobe не вернул корректный список audio streams."
+            else:
+                last_error = (proc.stderr or "").strip()[-500:]
         except Exception as exc:
             last_error = str(exc)[:500]
 
