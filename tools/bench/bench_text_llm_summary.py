@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import io
 import json
 import os
 import platform
@@ -1205,6 +1206,25 @@ def flags_for_variant(variants, variant_name: str) -> dict:
     raise ValueError(f"Benchmark variant is missing: {variant_name}")
 
 
+PUBLIC_AGGREGATE_FIELDS = (
+    "runs", "successful_runs", "total_seconds_median", "model_load_seconds_median",
+    "input_tokens_median", "time_to_first_token_seconds_median", "decode_seconds_median",
+    "output_tokens_median", "decode_tokens_per_second_median", "runs_with_quality_guard_flags",
+)
+
+
+def aggregate_csv_bytes(aggregates):
+    """Serialize numeric aggregate rows only, without per-run diagnostics or input metadata."""
+    table = io.StringIO(newline="")
+    writer = csv.DictWriter(table, fieldnames=("variant", *PUBLIC_AGGREGATE_FIELDS))
+    writer.writeheader()
+    for variant, row in aggregates.items():
+        writer.writerow({"variant": variant, **{
+            k: row[k] for k in PUBLIC_AGGREGATE_FIELDS if type(row.get(k)) in (int, float)
+        }})
+    return table.getvalue().encode("utf-8")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Run VCE Text LLM optimization benchmarks with quality-first guard.")
     ap.add_argument("--version", action="version", version=f"%(prog)s {SCRIPT_VERSION}")
@@ -1223,7 +1243,7 @@ def main():
         help="Run baseline + 9B Fast Summary + 4B Fast Summary; skip A/C/E for a targeted quality rerun.",
     )
     ap.add_argument("--upload", action="store_true",
-        help="Explicitly upload metrics/report to the configured GitHub repository; disabled by default.",
+        help="Explicitly upload aggregate summary.csv/summary.md to GitHub; disabled by default.",
     )
     ap.add_argument("--upload-outputs", action="store_true",
         help="Also upload generated model outputs. May contain sensitive content; requires --upload.",
@@ -1524,9 +1544,8 @@ def main():
         if args.upload:
             remote = f"artifacts/text-llm-benchmarks/{run_id}"
             uploads = {
-                "metrics.json": (outdir / "metrics.json").read_bytes(),
-                "runs.csv": csvpath.read_bytes(),
-                "report.md": report.encode(),
+                "summary.csv": aggregate_csv_bytes(agg),
+                "summary.md": report.encode("utf-8"),
             }
             if args.upload_outputs:
                 uploads["llm_outputs.json"] = (outdir / "llm_outputs.json").read_bytes()
