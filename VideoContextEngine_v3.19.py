@@ -4469,6 +4469,7 @@ def _vce_ensure_opencv_compatible_with_recovery(video_path):
 
     recovery_error = ""
     recovered = None
+    compatible = None
     try:
         _duration, recovered, note = _vce_validate_video_with_remux(
             video_path, force_remux=True, prior_error=initial_error
@@ -4485,9 +4486,12 @@ def _vce_ensure_opencv_compatible_with_recovery(video_path):
             return compatible, False, note
     except Exception as exc:
         recovery_error = str(getattr(exc, "detail", None) or exc)
-        if recovered and os.path.exists(recovered):
+        for candidate in (compatible, recovered):
+            if not candidate or not os.path.isfile(candidate):
+                continue
             try:
-                os.remove(recovered)
+                if Path(candidate).resolve() != Path(video_path).resolve() and not os.path.samefile(candidate, video_path):
+                    os.remove(candidate)
             except OSError:
                 # Preserve recovery diagnostics; stale temp files are removed at startup.
                 pass
