@@ -1639,43 +1639,95 @@ def _join_timed_text(items: List[tuple]) -> str:
     return output.strip()
 
 
+def _vce_asr_interval(item):
+    import math
+    try:
+        raw_left, raw_right = item["start"], item["end"]
+        if isinstance(raw_left, bool) or isinstance(raw_right, bool):
+            return None
+        left, right = float(raw_left), float(raw_right)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return (left, right) if math.isfinite(left) and math.isfinite(right) and right > left else None
+
+
+def _vce_asr_alignment(segment):
+    """Keep actual word intervals and unaligned tokens separate from the source text."""
+    raw_words = segment.get("words")
+    raw_words = raw_words if isinstance(raw_words, list) else []
+    timed, missing, all_tokens = [], [], []
+    for word in raw_words:
+        if not isinstance(word, dict):
+            continue
+        text = str(word.get("word") or word.get("text") or "")
+        if not text.strip():
+            continue
+        all_tokens.append(text)
+        interval = _vce_asr_interval(word)
+        if interval is not None:
+            timed.append((*interval, text))
+        else:
+            missing.append(text)
+    whole = str(segment.get("text") or "").strip()
+    if not whole:
+        whole = _join_timed_text([(i, word, True) for i, word in enumerate(all_tokens)])
+    return _vce_asr_interval(segment), timed, missing, not raw_words or len(timed) != len(raw_words), whole
+
+
+def _vce_asr_whole_in_scene(bounds, timed, start, end):
+    """Trust coarse ownership only if the interval and every measured word agree."""
+    return (bounds is not None and start <= bounds[0] < bounds[1] <= end
+            and all(bounds[0] <= left < right <= bounds[1] for left, right, _ in timed))
+
+
+def _vce_asr_overlaps_scene(bounds, timed, start, end):
+    return ((bounds is not None and bounds[0] < end and bounds[1] > start)
+            or any(left < end and right > start for left, right, _ in timed))
+
+
+def _vce_asr_unassigned_timing(scenes, whisper_segments):
+    """Preserve unaligned tokens once, outside scene transcript and summary evidence."""
+    scene_ranges = [(float(scene["start"]), float(scene["end"])) for scene in scenes]
+    unassigned = []
+    for index, segment in enumerate(whisper_segments or []):
+        bounds, timed, missing, incomplete, whole = _vce_asr_alignment(segment)
+        if not incomplete or not whole or any(
+            _vce_asr_whole_in_scene(bounds, timed, start, end) for start, end in scene_ranges
+        ):
+            continue
+        # With some valid timings, report only known missing tokens here. The full
+        # original is already available by index in ASR accepted_segments.
+        untimed_text = (_join_timed_text([(i, word, True) for i, word in enumerate(missing)])
+                        if timed else whole)
+        unassigned.append({
+            "accepted_segment_index": index,
+            "segment_bounds": list(bounds) if bounds is not None else None,
+            "untimed_text": untimed_text,
+            "affected_scene_indices": [i for i, (start, end) in enumerate(scene_ranges)
+                                       if _vce_asr_overlaps_scene(bounds, timed, start, end)],
+        })
+    return unassigned
+
+
 def transcript_for_scene(
     scene: Dict[str, float],
     whisper_segments: List[Dict[str, Any]],
 ) -> str:
-    """Build a scene transcript from word timestamps; use segment midpoints as fallback."""
+    """Assign actual words by their midpoints; use the full text only in a proven scene."""
     start = float(scene["start"])
     end = float(scene["end"])
+    if end <= start:
+        return ""
     parts: List[tuple] = []
     for segment in whisper_segments or []:
-        words = segment.get("words") or []
-        if isinstance(words, list) and words:
-            for word in words:
-                if not isinstance(word, dict):
-                    continue
-                try:
-                    word_start = float(word.get("start"))
-                    word_end = float(word.get("end"))
-                except (TypeError, ValueError):
-                    continue
-                text = str(word.get("word") or word.get("text") or "")
-                if word_end <= word_start or not text.strip():
-                    continue
-                midpoint = (word_start + word_end) / 2.0
-                if _inside_scene(midpoint, start, end):
-                    parts.append((midpoint, text, True))
-        else:
-            # Older/fallback ASR segments have no word timestamps. Assign the entire
-            # segment to the scene containing its midpoint so text is never duplicated.
-            try:
-                seg_start = float(segment["start"])
-                seg_end = float(segment["end"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            midpoint = (seg_start + seg_end) / 2.0
-            text = str(segment.get("text") or "").strip()
-            if text and _inside_scene(midpoint, start, end):
-                parts.append((midpoint, text, False))
+        bounds, timed, _missing, incomplete, whole = _vce_asr_alignment(segment)
+        if incomplete and whole and _vce_asr_whole_in_scene(bounds, timed, start, end):
+            parts.append(((bounds[0] + bounds[1]) / 2.0, whole, False))
+            continue
+        for left, right, text in timed:
+            midpoint = (left + right) / 2.0
+            if _inside_scene(midpoint, start, end):
+                parts.append((midpoint, text, True))
     return _join_timed_text(parts)
 
 
@@ -1773,65 +1825,48 @@ def _vce_start_bounded_keyframe_prefetch(
 def compute_audio_features_for_scene(
     scene: Dict[str, float],
     whisper_segments: List[Dict[str, Any]],
-) -> Dict[str, float]:
-    """Compute scene-local speech features from word timestamps when available."""
+) -> Dict[str, Any]:
+    """Use word intervals or explicitly estimated whole segments, never guessed ownership."""
     start = float(scene["start"])
     end = float(scene["end"])
     duration = max(0.001, end - start)
-    intervals: List[tuple] = []
+    observed: List[tuple] = []
+    estimated: List[tuple] = []
     word_count = 0
+    partial = False
 
     for segment in whisper_segments or []:
-        words = segment.get("words") or []
-        if isinstance(words, list) and words:
-            for word in words:
-                if not isinstance(word, dict):
-                    continue
-                try:
-                    word_start = float(word.get("start"))
-                    word_end = float(word.get("end"))
-                except (TypeError, ValueError):
-                    continue
-                text = str(word.get("word") or word.get("text") or "")
-                if word_end <= word_start or not text.strip():
-                    continue
-                midpoint = (word_start + word_end) / 2.0
-                if _inside_scene(midpoint, start, end):
-                    clipped_start = max(start, word_start)
-                    clipped_end = min(end, word_end)
-                    if clipped_end > clipped_start:
-                        intervals.append((clipped_start, clipped_end))
-                    # Whisper normally provides one lexical token per entry.
-                    if re.search(r"\w", text, flags=re.UNICODE):
-                        word_count += 1
-        else:
-            # No word alignment for this segment: use its midpoint, not overlap,
-            # for both word count and ownership. This prevents duplicated counts.
-            try:
-                seg_start = float(segment["start"])
-                seg_end = float(segment["end"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            midpoint = (seg_start + seg_end) / 2.0
-            if _inside_scene(midpoint, start, end):
-                clipped_start = max(start, seg_start)
-                clipped_end = min(end, seg_end)
-                if clipped_end > clipped_start:
-                    intervals.append((clipped_start, clipped_end))
-                word_count += len(str(segment.get("text") or "").strip().split())
+        bounds, timed, _missing, incomplete, whole = _vce_asr_alignment(segment)
+        whole_in_scene = incomplete and whole and _vce_asr_whole_in_scene(bounds, timed, start, end)
+        if whole_in_scene:
+            estimated.append(bounds)
+            word_count += len(whole.split())
+        elif incomplete and whole and _vce_asr_overlaps_scene(bounds, timed, start, end):
+            partial = True
 
-    # An empty/no-speech scene is intentionally represented by zero speech features.
+        for left, right, text in timed:
+            if end > start and _inside_scene((left + right) / 2.0, start, end):
+                observed.append((max(start, left), min(end, right)))
+                if not whole_in_scene and re.search(r"\w", text, flags=re.UNICODE):
+                    word_count += 1
+
+    # Unassigned speech is not silence. Report only a lower bound from measured
+    # word intervals, without mixing in an estimated span from another segment.
+    intervals = observed if partial else observed + estimated
     speech_duration = min(duration, _union_duration(intervals))
     speech_ratio = min(1.0, speech_duration / duration)
-    silence_ratio = max(0.0, 1.0 - speech_ratio)
     speaking_rate_wpm = (word_count / speech_duration * 60.0) if speech_duration > 0 else 0.0
-
-    return {
+    features = {
         "speech_duration": round(speech_duration, 3),
-        "speaking_rate_wpm": round(speaking_rate_wpm, 2),
+        "speaking_rate_wpm": None if partial else round(speaking_rate_wpm, 2),
         "speech_ratio": round(speech_ratio, 3),
-        "silence_ratio": round(silence_ratio, 3),
+        "silence_ratio": None if partial else round(max(0.0, 1.0 - speech_ratio), 3),
     }
+    if partial:
+        features["timing_basis"] = "word_timing_lower_bound"
+    elif estimated:
+        features["timing_basis"] = "segment_estimate"
+    return features
 
 
 # --- JSON RECOVERY AND CLEANUP ---
@@ -2699,7 +2734,11 @@ def generate_text_report(
             lines.append(f"   🎙️ TRANSCRIPT: \"{seg['audio_transcript']}\"")
 
         af = seg.get("audio_features") or {}
-        if af:
+        if af.get("timing_basis") == "word_timing_lower_bound":
+            lines.append(f"   🔊 AudioFeatures : speech≥{af['speech_ratio']:.2f}; паузы и темп не определены.")
+        elif af:
+            if af.get("timing_basis") == "segment_estimate":
+                lines.append("   🔊 Метрики речи оценены по границам целого аудиосегмента.")
             lines.append(
                 f"   🔊 AudioFeatures : speech={af.get('speech_ratio', 0):.2f}, "
                 f"silence={af.get('silence_ratio', 0):.2f}, "
@@ -4915,6 +4954,7 @@ async def analyze_video(
             else:
                 print("⚠️ [FFmpeg OCR] " + ffmpeg_ocr_reason)
 
+        whisper_segments: List[Dict[str, Any]] = []
         if skip_audio and skip_visual and not (enable_apple_ocr or (enable_ffmpeg_ocr and ffmpeg_ocr_available)):
 
             for idx, scene in enumerate(scenes_raw):
@@ -4937,7 +4977,6 @@ async def analyze_video(
             async with gpu_lock:
                 print("🔒 GPU Lock acquis.")
 
-                whisper_segments: List[Dict[str, Any]] = []
                 _vce_whisper_task = None
                 whisper_audio_error = None
                 _vce_whisper_model = None
@@ -5675,6 +5714,13 @@ async def analyze_video(
                 text_llm_result, backend=inference_backend, model=text_llm_model
             )
 
+        unassigned_asr = _vce_asr_unassigned_timing(scenes_raw, whisper_segments)
+        if unassigned_asr:
+            text_report_content += "\n--- ASR: РЕЧЬ БЕЗ ТОЧНОЙ ПРИВЯЗКИ К СЦЕНЕ ---\n"
+            text_report_content += "\n".join(
+                row["untimed_text"] for row in unassigned_asr if row["untimed_text"]
+            ) + "\n"
+
         txt_output_name = None
         txt_download_id = None
         if generate_txt:
@@ -5753,6 +5799,7 @@ async def analyze_video(
         json_payload = {
                 "meta": {
                     "source": source_name,
+                    "asr_diagnostics": {"unassigned_timing_segments": unassigned_asr},
                     "duration": round(video_duration, 2),
                     "process_time": round(process_duration, 2),
                     "global_summary": global_summary_text,
