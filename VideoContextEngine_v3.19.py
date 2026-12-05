@@ -3205,27 +3205,21 @@ async def save_ui_settings(payload: Dict[str, Any]):
     # vlm_model is always an MLX model selector; GGUF identifiers belong only in llama_cpp_* keys.
     allowed_vlm = {"mlx-community/Qwen3-VL-8B-Instruct-4bit", "mlx-community/Qwen3-VL-4B-Instruct-4bit"}
     allowed_whisper = {"tiny", "base", "small", "medium", "large"}
-    string_choices = {
-        "analysis_mode", "domain_profile", "runtime_profile", "ram_mode", "inference_backend",
-        "llama_cpp_vlm_model", "llama_cpp_vlm_mmproj", "llama_cpp_text_llm_model", "vlm_model", "whisper_model",
-    }
     merged = dict(current)
     for key, value in payload.items():
-        if key in string_choices and not isinstance(value, str):
-            raise HTTPException(422, f"Настройка {key} должна быть строкой")
         if key == "analysis_mode":
-            if value not in {"full", "whisper_ocr", "ocr_only"}: raise HTTPException(422, "Недопустимый сценарий анализа")
+            if not isinstance(value, str) or value not in {"full", "whisper_ocr", "ocr_only"}: raise HTTPException(422, "Недопустимый сценарий анализа")
         elif key == "domain_profile":
-            if value not in {"generic", "nsrspec"}:
+            if not isinstance(value, str) or value not in {"generic", "nsrspec"}:
                 raise HTTPException(422, "Недопустимый доменный профиль")
         elif key == "runtime_profile":
-            if value not in VCE_RUNTIME_PROFILES:
+            if not isinstance(value, str) or value not in VCE_RUNTIME_PROFILES:
                 raise HTTPException(422, "Недопустимый профиль выполнения")
         elif key == "ram_mode":
-            if value not in {"ram-", "ram+"}:
+            if not isinstance(value, str) or value not in {"ram-", "ram+"}:
                 raise HTTPException(422, "Недопустимый профиль памяти")
         elif key == "inference_backend":
-            if value not in {VCE_INFERENCE_BACKEND_MLX, VCE_INFERENCE_BACKEND_LLAMA_CPP}:
+            if not isinstance(value, str) or value not in {VCE_INFERENCE_BACKEND_MLX, VCE_INFERENCE_BACKEND_LLAMA_CPP}:
                 raise HTTPException(422, "Недопустимый inference backend")
         elif key in {"llama_cpp_vlm_model", "llama_cpp_vlm_mmproj", "llama_cpp_text_llm_model"}:
             allowed_gguf = {
@@ -3233,12 +3227,12 @@ async def save_ui_settings(payload: Dict[str, Any]):
                 "llama_cpp_vlm_mmproj": {DEFAULT_MMPROJ_GGUF},
                 "llama_cpp_text_llm_model": {DEFAULT_TEXT_LLM_MODEL_GGUF},
             }
-            if value not in allowed_gguf[key]:
+            if not isinstance(value, str) or value not in allowed_gguf[key]:
                 raise HTTPException(422, f"Недопустимая GGUF-модель: {key}")
         elif key == "vlm_model":
-            if value not in allowed_vlm: raise HTTPException(422, "Недопустимая VLM-модель")
+            if not isinstance(value, str) or value not in allowed_vlm: raise HTTPException(422, "Недопустимая VLM-модель")
         elif key == "whisper_model":
-            if value not in allowed_whisper: raise HTTPException(422, "Недопустимая Whisper-модель")
+            if not isinstance(value, str) or value not in allowed_whisper: raise HTTPException(422, "Недопустимая Whisper-модель")
         elif key == "text_llm_name_reconciliation_prompt":
             if not isinstance(value, str):
                 raise HTTPException(422, "Промпт согласования названий должен быть строкой")
