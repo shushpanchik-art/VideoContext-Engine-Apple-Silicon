@@ -666,6 +666,14 @@ button#stop:disabled { color:#4b4217 !important; }
   const getText = (el) => String(el?.innerText || el?.value || el?.textContent || "").replace(/\s+/g, " ").trim();
   const isSettingsUrl = (url) => String(url || "").includes("/api/v1/ui-settings");
   let editor = null;
+  let editRevision = 0;
+  let requestRevision = 0;
+  const startPromptRequest = () => ({request: ++requestRevision, edit: editRevision});
+  function trackPromptEditor(el) {
+    if (editor === el) return;
+    editor = el;
+    editor.addEventListener("input", () => { editRevision += 1; });
+  }
 
   function findButton(regex) {
     return [...document.querySelectorAll("button, input[type='button'], input[type='submit']")]
@@ -674,7 +682,7 @@ button#stop:disabled { color:#4b4217 !important; }
 
   function installEditor(attempt = 0) {
     if (document.getElementById(FIELD_ID)) {
-      editor = document.getElementById(FIELD_ID);
+      trackPromptEditor(document.getElementById(FIELD_ID));
       return true;
     }
     const saveButton = findButton(/сохранить\s+настройки/i);
@@ -730,11 +738,12 @@ button#stop:disabled { color:#4b4217 !important; }
     } else {
       settingsPanel.appendChild(wrapper);
     }
-    editor = textarea;
+    trackPromptEditor(textarea);
     return true;
   }
 
-  function populateFromSettings(data) {
+  function populateFromSettings(data, stamp) {
+    if (stamp.request !== requestRevision || stamp.edit !== editRevision) return;
     if (!editor) installEditor();
     if (!editor) return;
     const value = data?.settings?.[KEY] ?? data?.[KEY];
@@ -757,9 +766,10 @@ button#stop:disabled { color:#4b4217 !important; }
         // Leave the original request untouched if another UI version uses a different body format.
       }
     }
+    const stamp = isSettingsUrl(requestUrl) ? startPromptRequest() : null;
     const response = await nativeFetch(input, nextInit);
-    if (isSettingsUrl(requestUrl) && response.ok) {
-      response.clone().json().then(populateFromSettings).catch(() => {});
+    if (stamp && response.ok) {
+      response.clone().json().then((data) => populateFromSettings(data, stamp)).catch(() => {});
     }
     return response;
   };
@@ -768,9 +778,10 @@ button#stop:disabled { color:#4b4217 !important; }
     installEditor();
     // Explicit initial read also covers pages where the original UI fetched settings before
     // this editor was installed.
+    const stamp = startPromptRequest();
     nativeFetch("/api/v1/ui-settings", { cache: "no-store" })
       .then((r) => r.ok ? r.json() : null)
-      .then((data) => { if (data) populateFromSettings(data); })
+      .then((data) => { if (data) populateFromSettings(data, stamp); })
       .catch(() => {});
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
