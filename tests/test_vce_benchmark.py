@@ -131,6 +131,32 @@ class VCEBenchmarkTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Duplicate case_id"):
                 BENCH.load_manifest(root / "manifest.jsonl")
 
+    def test_pair_rejects_conflicting_reference_or_duration(self):
+        def score(run, reference, duration):
+            return BENCH._score_record({
+                "case_id": "same", "run_id": run, "reference": reference,
+                "hypothesis": reference, "video_seconds": duration, "wall_seconds": 5,
+                "stage_seconds": {}, "expected_terms": [], "model": "", "backend": "", "profile": "",
+            })
+
+        base = score("base", "Температура −5 °C", 10.0)
+        for reference, duration, error in [
+            ("другая запись", 10.0, "reference transcripts differ"),
+            ("Температура −5 °C", 15.0, "video durations differ"),
+        ]:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                BENCH.summarize([base, score("candidate", reference, duration)], baseline="base")
+        matches = score("candidate", " температура   −5 °C ", 10.0)
+        summary = BENCH.summarize([base, matches], baseline="base")
+        self.assertEqual(summary["comparisons"]["candidate"]["paired_case_count"], 1)
+
+    def test_exact_signed_term_complements_word_error_rate(self):
+        correct, wrong = "Температура −5 °C", "Температура +5 °C"
+        self.assertEqual(BENCH.edit_distance(BENCH.normalize_words(correct), BENCH.normalize_words(wrong)), 0)
+        self.assertEqual(BENCH.edit_distance(BENCH.normalize_text(correct), BENCH.normalize_text(wrong)), 1)
+        self.assertTrue(BENCH._contains_expected_term(correct, "−5 °C"))
+        self.assertFalse(BENCH._contains_expected_term(wrong, "−5 °C"))
+
 
 if __name__ == "__main__":
     unittest.main()
