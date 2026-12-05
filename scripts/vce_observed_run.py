@@ -381,7 +381,31 @@ def print_timing_summary(data: Any, http_status: int | None, request_wall_second
             value = timings.get(section)
             if value is not None:
                 print(section + ":", json.dumps(value, ensure_ascii=False))
-    print("Ветви пропуска:", json.dumps(meta.get("params", {}).get("skipped", {}), ensure_ascii=False))
+    params = meta.get("params")
+    print("Ветви пропуска:", json.dumps(params.get("skipped", {}) if isinstance(params, dict) else {}, ensure_ascii=False))
+
+
+def analysis_result_error(data: Any, fields: dict[str, Any]) -> str | None:
+    if not isinstance(data, dict):
+        return "Ответ анализа не является JSON-объектом."
+    if "_response_parse_error" in data:
+        return "Ответ анализа не является корректным JSON."
+    if "detail" in data:
+        return f"Ошибка API: {data['detail']}"
+    if not isinstance(data.get("meta"), dict) or not isinstance(data.get("segments"), list):
+        return "В ответе анализа нет meta или массива segments."
+    stage = data.get("text_llm")
+    if not isinstance(stage, dict):
+        stage = {}
+    status = str(stage.get("status", "")).strip().lower()
+    requested = str(fields.get("text_llm_enabled", "")).strip().lower() in {
+        "1", "true", "t", "yes", "y", "on",
+    }
+    if stage.get("error") or status in {"error", "failed", "cancelled"}:
+        return f"Text LLM: {stage.get('error') or status}"
+    if (requested or stage.get("enabled") is True) and status != "success":
+        return f"Text LLM: ожидаемый этап не подтверждён ({status or 'нет статуса'})."
+    return None
 
 
 def main() -> int:
@@ -644,18 +668,26 @@ def main() -> int:
     response_bytes = raw_body if isinstance(raw_body, bytes) else b""
     (run_dir / "response.json").write_bytes(response_bytes)
     try:
-        response_data = json.loads(response_bytes.decode("utf-8", errors="replace")) if response_bytes else {}
+        response_data = json.loads(response_bytes.decode("utf-8"))
     except Exception as exc:
         response_data = {"_response_parse_error": repr(exc), "_raw": response_bytes.decode("utf-8", errors="replace")[:10000]}
+    result_error = (
+        analysis_result_error(response_data, fields_for_upload)
+        if response_state["http_status"] == 200 else None
+    )
+    meta = response_data.get("meta") if isinstance(response_data, dict) else None
+    if not isinstance(meta, dict):
+        meta = {}
     write_json(run_dir / "response_summary.json", {
         "http_status": response_state["http_status"],
         "client_wall_seconds": round(elapsed_total, 3),
         "request_start": response_state["request_start"],
         "request_end": response_state["request_end"],
         "transport_error": response_state["error"],
+        "result_error": result_error,
         "api_error_detail": response_data.get("detail") if isinstance(response_data, dict) else None,
-        "video_scene_count": response_data.get("meta", {}).get("scene_count") if isinstance(response_data, dict) else None,
-        "video_process_time": response_data.get("meta", {}).get("process_time") if isinstance(response_data, dict) else None,
+        "video_scene_count": meta.get("scene_count"),
+        "video_process_time": meta.get("process_time"),
     })
     timings = save_timing_outputs(run_dir, response_data)
     metadata.update({
@@ -663,8 +695,9 @@ def main() -> int:
         "client_wall_seconds": round(elapsed_total, 3),
         "http_status": response_state["http_status"],
         "transport_error": response_state["error"],
-        "result_scene_count": response_data.get("meta", {}).get("scene_count") if isinstance(response_data, dict) else None,
-        "result_process_time_seconds": response_data.get("meta", {}).get("process_time") if isinstance(response_data, dict) else None,
+        "result_error": result_error,
+        "result_scene_count": meta.get("scene_count"),
+        "result_process_time_seconds": meta.get("process_time"),
     })
     write_json(run_dir / "run_metadata.json", metadata)
 
@@ -694,7 +727,10 @@ def main() -> int:
     if response_state["http_status"] != 200:
         print("Запрос завершился с HTTP-ошибкой; response.json и диагностика сохранены.")
         return 3
-    print("PASS: API завершил полный запрос с HTTP 200.")
+    if result_error:
+        print("ANALYSIS_INCOMPLETE:", result_error)
+        return 3
+    print("PASS: API вернул корректный результат анализа.")
     return 0
 
 

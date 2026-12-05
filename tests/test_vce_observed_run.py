@@ -1,7 +1,10 @@
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.vce_observed_run import (
@@ -9,6 +12,7 @@ from scripts.vce_observed_run import (
     flatten_timing_metrics,
     get_form_schema,
     get_listener_pids,
+    main,
     multipart_body,
     process_snapshot,
     resolve_form_fields,
@@ -17,6 +21,48 @@ from scripts.vce_observed_run import (
 
 
 class ObservedRunHelpersTests(unittest.TestCase):
+    def test_http_200_is_not_enough_to_pass_the_run(self):
+        good = {"meta": {"scene_count": 0}, "segments": []}
+        for body, enabled, expected in (
+            (b'{broken', False, 3),
+            (b'', False, 3),
+            (b'[]', False, 3),
+            (b'{"meta": []}', False, 3),
+            (json.dumps(good).encode(), False, 0),
+            (json.dumps(good).encode(), True, 3),
+            (json.dumps(dict(good, text_llm={"status": "failed", "error": "model error"})).encode(), True, 3),
+            (json.dumps(dict(good, text_llm={"status": "success"})).encode(), True, 0),
+        ):
+            with self.subTest(body=body, enabled=enabled), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                settings, video = root / "settings.json", root / "test.mp4"
+                settings.write_text("{}")
+                video.write_bytes(b"fixture")
+                argv = ["observed", "--settings", str(settings), "--video", str(video), "--out-root", str(root)]
+                out = io.StringIO()
+                response = io.BytesIO(body)
+                response.status = 200
+                with (
+                    patch("sys.argv", argv),
+                    patch("scripts.vce_observed_run.platform.system", return_value="Darwin"),
+                    patch("scripts.vce_observed_run.request_json", side_effect=[(200, {}), (200, {})]),
+                    patch("scripts.vce_observed_run.get_form_schema", return_value=({"text_llm_enabled": {"default": True}} if enabled else {}, "")),
+                    patch("scripts.vce_observed_run.find_log", return_value=None),
+                    patch("scripts.vce_observed_run.get_listener_pids", return_value=[]),
+                    patch("scripts.vce_observed_run.ffprobe_duration", return_value=None),
+                    patch("scripts.vce_observed_run.memory_pressure_snapshot", return_value=""),
+                    patch("scripts.vce_observed_run.urllib.request.urlopen", return_value=response),
+                    patch("scripts.vce_observed_run.threading.Thread", side_effect=lambda target, **_: SimpleNamespace(start=target, join=lambda **_: None)),
+                    redirect_stdout(out),
+                ):
+                    rc = main()
+                result = next(root.glob("run_*"))
+                self.assertEqual((result / "response.json").read_bytes(), body)
+                self.assertEqual(rc, expected, out.getvalue())
+                self.assertEqual("PASS:" in out.getvalue(), expected == 0)
+                outcome = json.loads((result / "response_summary.json").read_text())
+                self.assertEqual(bool(outcome["result_error"]), expected != 0)
+
     @patch("scripts.vce_observed_run.subprocess.run")
     @patch("scripts.vce_observed_run.Path.exists", return_value=True)
     def test_process_metrics_follow_the_selected_local_port(self, _exists, run):
