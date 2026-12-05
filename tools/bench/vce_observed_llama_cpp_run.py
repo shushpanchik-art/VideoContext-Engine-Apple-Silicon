@@ -131,7 +131,13 @@ def classify_backend_failure(
     if http_status == 200 and text_llm_status == "failed":
         code = "TEXT_LLM_FAILED"
     elif http_status == 200:
-        code = "PASS"
+        meta = response_data.get("meta") if isinstance(response_data, dict) else None
+        segments = response_data.get("segments") if isinstance(response_data, dict) else None
+        count = meta.get("scene_count") if isinstance(meta, dict) else None
+        if detail or not isinstance(segments, list) or type(count) is not int or count != len(segments):
+            code = "INVALID_ANALYSIS_RESPONSE"
+        else:
+            code = "PASS"
     elif "unexpected empty grammar stack" in lowered:
         code = "NATIVE_GRAMMAR_ABORT"
     elif any(marker in lowered for marker in (
@@ -579,7 +585,9 @@ def print_timing_summary(data: Any, http_status: int | None, request_wall_second
             value = timings.get(section)
             if value is not None:
                 print(section + ":", json.dumps(value, ensure_ascii=False))
-    print("Ветви пропуска:", json.dumps(meta.get("params", {}).get("skipped", {}), ensure_ascii=False))
+    params = meta.get("params")
+    skipped = params.get("skipped", {}) if isinstance(params, dict) else {}
+    print("Ветви пропуска:", json.dumps(skipped, ensure_ascii=False))
 
 
 def main() -> int:
@@ -893,6 +901,9 @@ def main() -> int:
         response_data = json.loads(response_bytes.decode("utf-8", errors="replace")) if response_bytes else {}
     except Exception as exc:
         response_data = {"_response_parse_error": repr(exc), "_raw": response_bytes.decode("utf-8", errors="replace")[:10000]}
+    response_meta = response_data.get("meta") if isinstance(response_data, dict) else None
+    if not isinstance(response_meta, dict):
+        response_meta = {}
     write_json(run_dir / "response_summary.json", {
         "http_status": response_state["http_status"],
         "client_wall_seconds": round(elapsed_total, 3),
@@ -904,8 +915,8 @@ def main() -> int:
         "text_llm_error": (response_data.get("text_llm") or {}).get("error") if isinstance(response_data, dict) and isinstance(response_data.get("text_llm"), dict) else None,
         "inference_backend": args.inference_backend,
         "runtime_profile": "baseline_mps_sequential",
-        "video_scene_count": response_data.get("meta", {}).get("scene_count") if isinstance(response_data, dict) else None,
-        "video_process_time": response_data.get("meta", {}).get("process_time") if isinstance(response_data, dict) else None,
+        "video_scene_count": response_meta.get("scene_count"),
+        "video_process_time": response_meta.get("process_time"),
     })
     metadata.update({
         "ended_at": ended_at,
@@ -914,8 +925,8 @@ def main() -> int:
         "transport_error": response_state["error"],
         "inference_backend": args.inference_backend,
         "runtime_profile": "baseline_mps_sequential",
-        "result_scene_count": response_data.get("meta", {}).get("scene_count") if isinstance(response_data, dict) else None,
-        "result_process_time_seconds": response_data.get("meta", {}).get("process_time") if isinstance(response_data, dict) else None,
+        "result_scene_count": response_meta.get("scene_count"),
+        "result_process_time_seconds": response_meta.get("process_time"),
     })
     write_json(run_dir / "run_metadata.json", metadata)
 
