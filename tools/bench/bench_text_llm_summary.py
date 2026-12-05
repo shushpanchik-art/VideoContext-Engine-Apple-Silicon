@@ -1163,6 +1163,32 @@ def benchmark_variants(focused_quality=False):
     return all_variants
 
 
+def select_comparison_profile(agg):
+    """Select only comparable profiles with complete and verified repeats."""
+    base_cov = agg.get("baseline", {}).get("critical_atom_coverage_median")
+    candidates = []
+    for name in ("A_thinking_off", "B_fast_summary", "C_compact_context"):
+        r = agg.get(name, {})
+        good = (
+            r.get("runs", 0) > 0
+            and r.get("successful_runs") == r.get("runs")
+            and r.get("all_json_valid")
+            and r.get("all_scene_ids_valid")
+            and r.get("source_preserved_all")
+            and r.get("runs_with_quality_guard_flags", 0) == 0
+        )
+        if name == "A_thinking_off":
+            good = good and r.get("thinking_off_applied_all")
+        if name == "B_fast_summary":
+            good = good and r.get("prompt_rewrite_ok_all") and r.get("generated_enrichment_empty_all")
+        cov = r.get("critical_atom_coverage_median")
+        if base_cov is not None and cov is not None and cov < base_cov - 0.05:
+            good = False
+        if good and isinstance(r.get("total_seconds_median"), (int, float)):
+            candidates.append((r["total_seconds_median"], name))
+    return min(candidates)[1] if candidates else "baseline"
+
+
 def comparison_reference_variant(best_9b_variant: str, *, focused_quality: bool = False) -> str:
     """Use the full-output baseline as the 4B reference in focused quality mode.
 
@@ -1293,38 +1319,7 @@ def main():
                     m.get("output_tokens"),
                 )
         agg = med_agg(runs)
-        base_cov = agg.get("baseline", {}).get("critical_atom_coverage_median")
-        candidates = []
-        for name in ("A_thinking_off", "B_fast_summary", "C_compact_context"):
-            r = agg.get(name, {})
-            good = (
-                r.get("successful_runs", 0) > 0
-                and r.get("all_json_valid")
-                and r.get("all_scene_ids_valid")
-                and r.get("source_preserved_all")
-                and r.get("runs_with_quality_guard_flags", 0) == 0
-            )
-            if name == "A_thinking_off":
-                good = good and r.get("thinking_off_applied_all")
-            if name == "B_fast_summary":
-                good = good and r.get("prompt_rewrite_ok_all") and r.get("generated_enrichment_empty_all")
-            cov = r.get("critical_atom_coverage_median")
-            if base_cov is not None and cov is not None and cov < base_cov - 0.05:
-                good = False
-            if good and isinstance(r.get("total_seconds_median"), (int, float)):
-                candidates.append((r["total_seconds_median"], name))
-        if not candidates:
-            candidates = [
-                (agg[n]["total_seconds_median"], n)
-                for n in ("A_thinking_off", "B_fast_summary", "C_compact_context")
-                if agg.get(n, {}).get("successful_runs")
-                and isinstance(agg[n].get("total_seconds_median"), (int, float))
-                and agg[n].get("all_json_valid")
-                and agg[n].get("all_scene_ids_valid")
-                and agg[n].get("source_preserved_all")
-                and agg[n].get("runs_with_quality_guard_flags", 0) == 0
-            ]
-        best = min(candidates)[1] if candidates else "baseline"
+        best = select_comparison_profile(agg)
         comparison_reference = comparison_reference_variant(best, focused_quality=args.focused_quality)
         bestflags = flags_for_variant(variants, comparison_reference)
         if args.focused_quality and comparison_reference != best:
