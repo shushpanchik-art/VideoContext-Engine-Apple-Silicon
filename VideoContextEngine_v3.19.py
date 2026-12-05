@@ -3205,8 +3205,14 @@ async def save_ui_settings(payload: Dict[str, Any]):
     # vlm_model is always an MLX model selector; GGUF identifiers belong only in llama_cpp_* keys.
     allowed_vlm = {"mlx-community/Qwen3-VL-8B-Instruct-4bit", "mlx-community/Qwen3-VL-4B-Instruct-4bit"}
     allowed_whisper = {"tiny", "base", "small", "medium", "large"}
+    string_choices = {
+        "analysis_mode", "domain_profile", "runtime_profile", "ram_mode", "inference_backend",
+        "llama_cpp_vlm_model", "llama_cpp_vlm_mmproj", "llama_cpp_text_llm_model", "vlm_model", "whisper_model",
+    }
     merged = dict(current)
     for key, value in payload.items():
+        if key in string_choices and not isinstance(value, str):
+            raise HTTPException(422, f"Настройка {key} должна быть строкой")
         if key == "analysis_mode":
             if value not in {"full", "whisper_ocr", "ocr_only"}: raise HTTPException(422, "Недопустимый сценарий анализа")
         elif key == "domain_profile":
