@@ -80,7 +80,8 @@ class FullDistributionInstallerTests(unittest.TestCase):
         self.assertIn("VideoContext-Engine", script)
 
     def test_native_repair_only_replaces_and_opens_a_verified_copy(self):
-        for scenario in ("invalid_signature", "success", "replace_failed", "open_failed", "swap_interrupted"):
+        for scenario in ("invalid_signature", "success", "replace_failed", "open_failed", "swap_interrupted",
+                         "unrelated_alias", "alias_changed"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as scratch:
                 root = Path(scratch)
                 app = root / "VideoContext Engine.app"
@@ -91,6 +92,10 @@ class FullDistributionInstallerTests(unittest.TestCase):
                 binary.write_text("old binary")
                 (app / "Contents/Info.plist").write_text("old plist")
                 (resources / "start_server.command").write_text("old launcher")
+                alias = root / "Desktop/VideoContext Engine"
+                alias.parent.mkdir()
+                alias.write_text(str(root / "Unrelated.app" if scenario == "unrelated_alias" else app))
+                original_alias = alias.read_text()
                 shim_dir = root / "bin"
                 shim_dir.mkdir()
 
@@ -102,6 +107,8 @@ class FullDistributionInstallerTests(unittest.TestCase):
                 shim("sudo", 'exec "$@"')
                 shim("quiet", "exit 0")
                 shim("absent", "exit 1")
+                shim("osascript", 'cat "${@: -1}"')
+                shim("stat", 'cksum < "${@: -1}"')
                 shim("ditto", 'cp -R "$1" "$2"')
                 shim("curl", '''while [[ "$1" != "-o" ]]; do shift; done
 case "$2" in
@@ -125,6 +132,9 @@ printf opened > "$OPEN_MARKER"
   kill -KILL "$PPID"
   exit 0
 fi
+if [[ "$SCENARIO" == alias_changed && "$2" == "$APP_FIXTURE" ]]; then
+  printf 'changed during swap' > "$ALIAS_FIXTURE"
+fi
 if [[ "$SCENARIO" == replace_failed && "$1" == *"/.vce-repair."*/"VideoContext Engine.app" ]]; then
   exit 1
 fi
@@ -134,6 +144,7 @@ exec /bin/mv "$@"''')
                 for command, replacement in {
                     "/usr/sbin/lsof": "absent", "/usr/bin/pgrep": "absent",
                     "/usr/bin/ditto": "ditto", "/usr/libexec/PlistBuddy": "quiet",
+                    "/usr/bin/osascript": "osascript",
                     "/usr/bin/xattr": "quiet", "/usr/bin/codesign": "codesign",
                     "/bin/mv": "mv",
                     "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister":
@@ -145,7 +156,8 @@ exec /bin/mv "$@"''')
                 marker = root / "opened"
                 env = {**os.environ, "PATH": str(shim_dir) + os.pathsep + os.environ["PATH"],
                        "HOME": str(root), "TMPDIR": str(root), "OPEN_MARKER": str(marker), "SCENARIO": scenario,
-                       "SIGN_VALID": str(int(scenario != "invalid_signature"))}
+                       "SIGN_VALID": str(int(scenario != "invalid_signature")),
+                       "APP_FIXTURE": str(app), "ALIAS_FIXTURE": str(alias)}
                 result = subprocess.run(
                     ["bash", str(repair)], input="INSTALL\n", env=env,
                     capture_output=True, text=True, timeout=15,
@@ -163,16 +175,25 @@ exec /bin/mv "$@"''')
                     self.assertIn("Сначала восстанови исходный пакет", rerun.stdout)
                     self.assertFalse(app.exists())
                     self.assertFalse(marker.exists())
+                    self.assertFalse(alias.is_symlink())
+                    self.assertEqual(alias.read_text(), original_alias)
                     self.assertEqual((previous / "Contents/MacOS/VideoContextStatusBar").read_text(), "old binary")
                     self.assertEqual((previous / "Contents/Resources/start_server.command").read_text(), "old launcher")
                     continue
-                if scenario in ("success", "open_failed"):
+                if scenario in ("success", "open_failed", "unrelated_alias", "alias_changed"):
                     self.assertEqual(result.returncode, int(scenario == "open_failed"),
                                      result.stdout + result.stderr)
                     self.assertEqual(binary.read_text(), "new binary")
                     self.assertTrue(marker.exists())
                     [previous] = root.glob(".vce-repair.*/previous.app")
                     self.assertEqual((previous / "Contents/MacOS/VideoContextStatusBar").read_text(), "old binary")
+                    if scenario in ("success", "open_failed"):
+                        self.assertTrue(alias.is_symlink())
+                        self.assertEqual(alias.readlink(), app)
+                    else:
+                        self.assertFalse(alias.is_symlink())
+                        expected_alias = "changed during swap" if scenario == "alias_changed" else original_alias
+                        self.assertEqual(alias.read_text(), expected_alias)
                     if scenario == "open_failed":
                         self.assertIn(str(previous), result.stdout)
                         self.assertNotIn("✅ Готово", result.stdout)
@@ -184,6 +205,8 @@ exec /bin/mv "$@"''')
                     self.assertEqual(binary.read_text(), "old binary")
                     self.assertEqual((resources / "start_server.command").read_text(), "old launcher")
                     self.assertFalse(marker.exists())
+                    self.assertFalse(alias.is_symlink())
+                    self.assertEqual(alias.read_text(), original_alias)
 
     def test_documentation_has_one_command_and_model_download_boundary(self):
         readme = README.read_text(encoding="utf-8")

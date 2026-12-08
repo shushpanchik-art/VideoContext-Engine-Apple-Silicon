@@ -4,6 +4,7 @@ set -Eeuo pipefail
 
 APP_TARGET="/Applications/VideoContext Engine.app"
 RESOURCE_DIR="$APP_TARGET/Contents/Resources"
+DESKTOP_ALIAS="$HOME/Desktop/VideoContext Engine"
 SWIFT_URL="https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engine-Apple-Silicon/main/macos/VideoContext%20Engine.app/Contents/Resources/VideoContextStatusBar.swift"
 START_SERVER_URL="https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engine-Apple-Silicon/main/macos/VideoContext%20Engine.app/Contents/Resources/start_server.command"
 TMP_DIR="$(/usr/bin/mktemp -d)"
@@ -104,11 +105,36 @@ echo "[5/6] Замена проверенной копией и регистра
 if /usr/bin/pgrep -f '/Applications/VideoContext Engine.app/Contents/MacOS/VideoContextStatusBar' >/dev/null 2>&1; then
   fail "Приложение было открыто во время подготовки. Исходное приложение сохранено."
 fi
+# A Finder alias follows an inode when the old bundle moves into backup.
+# Record only an existing alias to this exact app; leave all other items alone.
+alias_stat=""
+if [[ -f "$DESKTOP_ALIAS" && ! -L "$DESKTOP_ALIAS" ]]; then
+  alias_stat="$(stat -f '%d:%i:%m:%c:%z' "$DESKTOP_ALIAS")" || alias_stat=""
+  resolves_to="$(/usr/bin/osascript -l JavaScript -e 'function run(args) {
+    ObjC.import("Foundation");
+    var url = $.NSURL.URLByResolvingAliasFileAtURLOptionsError($.NSURL.fileURLWithPath(args[0]), 768, null);
+    return url.isNil() ? "" : ObjC.unwrap(url.path);
+  }' "$DESKTOP_ALIAS" 2>/dev/null || true)"
+  [[ "$resolves_to" == "$APP_TARGET" ]] || alias_stat=""
+fi
 sudo /bin/mv "$APP_TARGET" "$PREVIOUS" || fail "Не удалось сохранить исходное приложение."
 if ! sudo /bin/mv "$APP_STAGED" "$APP_TARGET"; then
   sudo /bin/mv "$PREVIOUS" "$APP_TARGET" || fail "Не удалось вернуть приложение. Исходный пакет: $PREVIOUS"
   fail "Не удалось установить копию. Исходное приложение восстановлено."
 fi
+update_desktop_alias() {
+  if [[ -n "$alias_stat" && -f "$DESKTOP_ALIAS" && ! -L "$DESKTOP_ALIAS" &&
+        "$(stat -f '%d:%i:%m:%c:%z' "$DESKTOP_ALIAS" 2>/dev/null)" == "$alias_stat" ]]; then
+    # Put the replacement on the same volume as the Desktop.
+    local alias_tmp
+    alias_tmp="$(mktemp -d "$HOME/Desktop/.vce-alias.XXXXXX")" || return 1
+    if ! ln -s "$APP_TARGET" "$alias_tmp/link" || ! mv -f "$alias_tmp/link" "$DESKTOP_ALIAS"; then
+      echo "Проверьте ярлык на рабочем столе. Приложение установлено в Программы." >&2
+    fi
+    rm -rf "$alias_tmp" || return 1
+  fi
+}
+update_desktop_alias || echo "Не удалось обновить ярлык на рабочем столе."
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_TARGET" >/dev/null 2>&1 || true
 echo "[6/6] Запуск приложения и очистка старых процессов…"
 open "$APP_TARGET" || fail "Не удалось открыть проверенное приложение. Предыдущий пакет: $PREVIOUS"
