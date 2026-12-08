@@ -197,7 +197,19 @@ server.serve_forever()
                      "open", "osascript", "xcrun", "curl", "python3.11"):
             script = {
                 "uname": 'if [[ "$1" == -m ]]; then echo arm64; else /usr/bin/uname "$@"; fi',
-                "codesign": '[[ "$FAULT" != sign ]]',
+                "codesign": '''set -e
+[[ "$FAULT" != sign ]] || exit 1
+seal="${!#}/Contents/_CodeSignature"
+if [[ "$1" == --verify ]]; then
+  [[ "$(/usr/bin/stat -f '%Lp' "$seal")" == 755 ]] || exit 1
+  [[ "$(/usr/bin/stat -f '%Lp' "$seal/CodeResources")" == 644 ]]
+else
+  umask 077
+  mkdir -p "$seal"
+  chmod 700 "$seal"
+  printf seal > "$seal/CodeResources"
+  chmod 600 "$seal/CodeResources"
+fi''',
                 "pgrep": 'exit 1', "lsof": 'exit 1', "curl": 'exit 70',
                 "brew": '[[ "$1" != --prefix ]] || echo "$SANDBOX"',
                 "sudo": '[[ "$1" != -v ]] || exit 0\n'
