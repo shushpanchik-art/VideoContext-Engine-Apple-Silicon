@@ -1,5 +1,9 @@
 from pathlib import Path
 import json
+import os
+import shlex
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,7 +65,7 @@ class FullDistributionInstallerTests(unittest.TestCase):
             "start_server.command",
             "START_SERVER_URL",
             'exec "$PYTHON" "$ENGINE"',
-            "start_server.command.old",
+            "previous.app",
             "swiftc",
             "codesign",
         ):
@@ -74,17 +78,77 @@ class FullDistributionInstallerTests(unittest.TestCase):
         self.assertIn("VCE_PROJECT_DIR", script)
         self.assertIn("VideoContext-Engine", script)
 
-    def test_native_repair_checks_readable_signature_before_opening_app(self):
-        script = APP_REPAIR.read_text(encoding="utf-8")
-        signing = script.index('/usr/bin/codesign --force --deep --sign - "$APP_TARGET"')
-        directory = script.index('chmod 755 "$APP_TARGET/Contents/_CodeSignature"')
-        resources = script.index('chmod 644 "$APP_TARGET/Contents/_CodeSignature/CodeResources"')
-        verification = script.index('/usr/bin/codesign --verify --deep --strict "$APP_TARGET" || fail')
-        launch = script.index('open "$APP_TARGET"')
-        self.assertLess(signing, directory)
-        self.assertLess(directory, resources)
-        self.assertLess(resources, verification)
-        self.assertLess(verification, launch)
+    def test_native_repair_only_replaces_and_opens_a_verified_copy(self):
+        for valid in (False, True):
+            with self.subTest(valid=valid), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                app = root / "VideoContext Engine.app"
+                resources = app / "Contents/Resources"
+                resources.mkdir(parents=True)
+                binary = app / "Contents/MacOS/VideoContextStatusBar"
+                binary.parent.mkdir()
+                binary.write_text("old binary")
+                (app / "Contents/Info.plist").write_text("old plist")
+                (resources / "start_server.command").write_text("old launcher")
+                shim_dir = root / "bin"
+                shim_dir.mkdir()
+
+                def shim(name, commands):
+                    file = shim_dir / name
+                    file.write_text("#!/bin/bash\nset -eu\n" + commands + "\n")
+                    file.chmod(0o755)
+
+                shim("sudo", 'exec "$@"')
+                shim("quiet", "exit 0")
+                shim("absent", "exit 1")
+                shim("ditto", 'cp -R "$1" "$2"')
+                shim("curl", '''while [[ "$1" != "-o" ]]; do shift; done
+case "$2" in
+  *.swift) printf '// VCE_MANAGED_ENGINE_PROCESS_LIFECYCLE_V1\\n' > "$2" ;;
+  *) printf 'exec "$PYTHON" "$ENGINE"\\n' > "$2" ;;
+esac''')
+                shim("xcrun", '''while [[ "$1" != "-o" ]]; do shift; done
+printf 'new binary' > "$2"''')
+                shim("codesign", '''for target; do :; done
+if [[ "$1" == --verify ]]; then
+  [[ "$target" == *"/.vce-repair."* ]] && [[ "$SIGN_VALID" == 1 ]]
+else
+  mkdir -p "$target/Contents/_CodeSignature"
+  printf seal > "$target/Contents/_CodeSignature/CodeResources"
+fi''')
+                shim("open", '''[[ "$(cat "$1/Contents/MacOS/VideoContextStatusBar")" == "new binary" ]]
+printf opened > "$OPEN_MARKER"''')
+                source = APP_REPAIR.read_text(encoding="utf-8").replace(
+                    '"/Applications/VideoContext Engine.app"', shlex.quote(str(app)))
+                for command, replacement in {
+                    "/usr/sbin/lsof": "absent", "/usr/bin/pgrep": "absent",
+                    "/usr/bin/ditto": "ditto", "/usr/libexec/PlistBuddy": "quiet",
+                    "/usr/bin/xattr": "quiet", "/usr/bin/codesign": "codesign",
+                    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister":
+                        "quiet",
+                }.items():
+                    source = source.replace(command, shlex.quote(str(shim_dir / replacement)))
+                repair = root / "repair.command"
+                repair.write_text(source)
+                marker = root / "opened"
+                env = {**os.environ, "PATH": str(shim_dir) + os.pathsep + os.environ["PATH"],
+                       "HOME": str(root), "OPEN_MARKER": str(marker), "SIGN_VALID": str(int(valid))}
+                result = subprocess.run(
+                    ["bash", str(repair)], input="INSTALL\n", env=env,
+                    capture_output=True, text=True, timeout=15,
+                )
+                if valid:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(binary.read_text(), "new binary")
+                    self.assertTrue(marker.exists())
+                    [previous] = root.glob(".vce-repair.*/previous.app")
+                    self.assertEqual((previous / "Contents/MacOS/VideoContextStatusBar").read_text(), "old binary")
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Подпись копии не прошла проверку", result.stdout)
+                    self.assertEqual(binary.read_text(), "old binary")
+                    self.assertEqual((resources / "start_server.command").read_text(), "old launcher")
+                    self.assertFalse(marker.exists())
 
     def test_documentation_has_one_command_and_model_download_boundary(self):
         readme = README.read_text(encoding="utf-8")

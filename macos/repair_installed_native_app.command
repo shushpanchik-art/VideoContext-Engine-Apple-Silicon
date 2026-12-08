@@ -4,12 +4,16 @@ set -Eeuo pipefail
 
 APP_TARGET="/Applications/VideoContext Engine.app"
 RESOURCE_DIR="$APP_TARGET/Contents/Resources"
-BINARY="$APP_TARGET/Contents/MacOS/VideoContextStatusBar"
 SWIFT_URL="https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engine-Apple-Silicon/main/macos/VideoContext%20Engine.app/Contents/Resources/VideoContextStatusBar.swift"
 START_SERVER_URL="https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engine-Apple-Silicon/main/macos/VideoContext%20Engine.app/Contents/Resources/start_server.command"
-STAMP="$(date +%Y%m%d_%H%M%S)"
 TMP_DIR="$(/usr/bin/mktemp -d)"
-cleanup() { /bin/rm -rf "$TMP_DIR"; }
+STAGE_ROOT=""
+cleanup() {
+  /bin/rm -rf "$TMP_DIR"
+  if [[ -n "$STAGE_ROOT" && ! -e "$STAGE_ROOT/previous.app" ]]; then
+    sudo /bin/rm -rf "$STAGE_ROOT"
+  fi
+}
 trap cleanup EXIT
 
 fail() {
@@ -19,7 +23,7 @@ fail() {
   exit 1
 }
 
-[[ -d "$APP_TARGET/Contents" ]] || fail "Не найдено $APP_TARGET."
+[[ -d "$APP_TARGET/Contents" && ! -L "$APP_TARGET" ]] || fail "Не найден самостоятельный пакет $APP_TARGET."
 [[ -d "$RESOURCE_DIR" ]] || fail "В приложении отсутствует Contents/Resources."
 [[ -f "$RESOURCE_DIR/start_server.command" ]] || fail "В приложении отсутствует start_server.command."
 command -v xcrun >/dev/null 2>&1 || fail "Не найден swiftc. Установи Xcode Command Line Tools."
@@ -54,27 +58,41 @@ xcrun swiftc -O "$TMP_DIR/VideoContextStatusBar.swift" \
   -framework AppKit -framework WebKit \
   -o "$TMP_DIR/VideoContextStatusBar" || fail "Сборка Swift завершилась ошибкой."
 
-echo "[3/6] Резервная копия текущей оболочки и launcher…"
-BACKUP_DIR="$HOME/Desktop/VideoContext Engine native backup $STAMP"
-mkdir -p "$BACKUP_DIR"
-if [[ -f "$BINARY" ]]; then cp -p "$BINARY" "$BACKUP_DIR/VideoContextStatusBar.old"; fi
-if [[ -f "$RESOURCE_DIR/VideoContextStatusBar.swift" ]]; then cp -p "$RESOURCE_DIR/VideoContextStatusBar.swift" "$BACKUP_DIR/VideoContextStatusBar.swift.old"; fi
-if [[ -f "$RESOURCE_DIR/start_server.command" ]]; then cp -p "$RESOURCE_DIR/start_server.command" "$BACKUP_DIR/start_server.command.old"; fi
+echo "[3/6] Подготовка отдельной копии приложения…"
+STAGE_ROOT="$(sudo /usr/bin/mktemp -d "${APP_TARGET%/*}/.vce-repair.XXXXXX")" || fail "Не удалось создать временный каталог."
+sudo /bin/chmod 755 "$STAGE_ROOT" || fail "Не удалось открыть временный каталог для проверки."
+APP_STAGED="$STAGE_ROOT/VideoContext Engine.app"
+PREVIOUS="$STAGE_ROOT/previous.app"
+sudo /usr/bin/ditto "$APP_TARGET" "$APP_STAGED" || fail "Не удалось скопировать приложение."
+STAGED_RESOURCES="$APP_STAGED/Contents/Resources"
+for path in "$APP_STAGED/Contents" "$APP_STAGED/Contents/MacOS" "$STAGED_RESOURCES" \
+  "$APP_STAGED/Contents/Info.plist" "$APP_STAGED/Contents/MacOS/VideoContextStatusBar" \
+  "$STAGED_RESOURCES/VideoContextStatusBar.swift" "$STAGED_RESOURCES/start_server.command" \
+  "$APP_STAGED/Contents/_CodeSignature" "$APP_STAGED/Contents/_CodeSignature/CodeResources"; do
+  [[ ! -L "$path" ]] || fail "В копии обнаружена ссылка вместо компонента приложения."
+done
 
-echo "[4/6] Установка новой оболочки и launcher…"
-sudo install -m 755 "$TMP_DIR/VideoContextStatusBar" "$BINARY" || fail "Не удалось установить бинарный файл."
-sudo install -m 644 "$TMP_DIR/VideoContextStatusBar.swift" "$RESOURCE_DIR/VideoContextStatusBar.swift" || fail "Не удалось установить Swift-код."
-sudo install -m 755 "$TMP_DIR/start_server.command" "$RESOURCE_DIR/start_server.command" || fail "Не удалось установить start_server.command."
-sudo /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable VideoContextStatusBar" "$APP_TARGET/Contents/Info.plist"
-sudo /usr/libexec/PlistBuddy -c "Set :LSUIElement false" "$APP_TARGET/Contents/Info.plist"
-sudo /usr/bin/xattr -cr "$APP_TARGET" || fail "Не удалось очистить метаданные приложения перед подписью."
-sudo /usr/bin/codesign --force --deep --sign - "$APP_TARGET" || fail "Не удалось переподписать приложение."
-# Clean install uses a private umask for backups. The app seal must be readable by its users.
-sudo /bin/chmod 755 "$APP_TARGET/Contents/_CodeSignature" || fail "Не удалось выставить права каталога подписи."
-sudo /bin/chmod 644 "$APP_TARGET/Contents/_CodeSignature/CodeResources" || fail "Не удалось выставить права подписи."
-/usr/bin/codesign --verify --deep --strict "$APP_TARGET" || fail "Подпись приложения не прошла проверку."
+echo "[4/6] Обновление и проверка подписи копии…"
+sudo install -m 755 "$TMP_DIR/VideoContextStatusBar" "$APP_STAGED/Contents/MacOS/VideoContextStatusBar" || fail "Не удалось установить бинарный файл."
+sudo install -m 644 "$TMP_DIR/VideoContextStatusBar.swift" "$STAGED_RESOURCES/VideoContextStatusBar.swift" || fail "Не удалось установить Swift-код."
+sudo install -m 755 "$TMP_DIR/start_server.command" "$STAGED_RESOURCES/start_server.command" || fail "Не удалось установить start_server.command."
+sudo /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable VideoContextStatusBar" "$APP_STAGED/Contents/Info.plist"
+sudo /usr/libexec/PlistBuddy -c "Set :LSUIElement false" "$APP_STAGED/Contents/Info.plist"
+sudo /usr/bin/xattr -cr "$APP_STAGED" || fail "Не удалось очистить метаданные приложения перед подписью."
+sudo /usr/bin/codesign --force --deep --sign - "$APP_STAGED" || fail "Не удалось переподписать приложение."
+sudo /bin/chmod 755 "$APP_STAGED/Contents/_CodeSignature" || fail "Не удалось выставить права каталога подписи."
+sudo /bin/chmod 644 "$APP_STAGED/Contents/_CodeSignature/CodeResources" || fail "Не удалось выставить права подписи."
+/usr/bin/codesign --verify --deep --strict "$APP_STAGED" || fail "Подпись копии не прошла проверку. Исходное приложение сохранено."
 
-echo "[5/6] Подпись приложения и регистрация…"
+echo "[5/6] Замена проверенной копией и регистрация…"
+if /usr/bin/pgrep -f '/Applications/VideoContext Engine.app/Contents/MacOS/VideoContextStatusBar' >/dev/null 2>&1; then
+  fail "Приложение было открыто во время подготовки. Исходное приложение сохранено."
+fi
+sudo /bin/mv "$APP_TARGET" "$PREVIOUS" || fail "Не удалось сохранить исходное приложение."
+if ! sudo /bin/mv "$APP_STAGED" "$APP_TARGET"; then
+  sudo /bin/mv "$PREVIOUS" "$APP_TARGET" || fail "Не удалось вернуть приложение. Исходный пакет: $PREVIOUS"
+  fail "Не удалось установить копию. Исходное приложение восстановлено."
+fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_TARGET" >/dev/null 2>&1 || true
 echo "[6/6] Запуск приложения и очистка старых процессов…"
 open "$APP_TARGET"
@@ -83,5 +101,5 @@ echo
 echo "✅ Готово. При закрытии приложения сервер будет завершаться."
 echo "При следующем запуске приложение сначала очистит осиротевшие процессы этого проекта."
 echo "Журнал сервера: $HOME/Library/Logs/VideoContext Engine/server.log"
-echo "Резервная копия оболочки и launcher: $BACKUP_DIR"
+echo "Резервная копия приложения: $PREVIOUS"
 echo "Настройки и исходный Python-файл движка не изменялись."
