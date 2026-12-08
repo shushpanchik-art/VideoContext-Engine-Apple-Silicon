@@ -12,20 +12,20 @@ COMMIT_INFO = ROOT / "COMMIT_INFO.txt"
 TEST_STATUS = ROOT / "TEST_STATUS.md"
 
 
-class TestRepositoryHygiene(unittest.TestCase):
-    def test_cleanup_preserves_default_protected_and_open_pr_branches(self):
-        workflow = CLEANUP_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("defaultBranch", workflow)
-        self.assertIn("branch.protected", workflow)
-        self.assertIn("openHeads.has(ref)", workflow)
-        self.assertIn('ref === defaultBranch', workflow)
+def cleanup_script():
+    lines = CLEANUP_WORKFLOW.read_text(encoding="utf-8").splitlines()
+    marker = next(i for i, line in enumerate(lines) if line.strip() == "script: |")
+    indent = len(lines[marker]) - len(lines[marker].lstrip()) + 2
+    return "\n".join(line[indent:] for line in lines[marker + 1:]).strip() + "\n"
 
-    def test_merged_pr_branch_is_deleted_only_if_its_tip_was_not_reused(self):
+
+class TestRepositoryHygiene(unittest.TestCase):
+    def test_cleanup_requires_manual_dispatch_and_reviewed_refs(self):
         workflow = CLEANUP_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("const mergedHeads = new Map()", workflow)
-        self.assertIn("shas.add(pr.head.sha)", workflow)
-        self.assertIn("mergedShas.has(branch.commit.sha)", workflow)
-        self.assertIn("Preserved reused branch with a newer tip", workflow)
+        self.assertIn("  workflow_dispatch:", workflow)
+        self.assertNotIn("\n  push:", workflow)
+        self.assertIn("REVIEWED_BRANCHES", workflow)
+        self.assertIn("branch.protected", workflow)
 
     def test_orphan_cleanup_requires_zero_commits_ahead_of_main(self):
         workflow = CLEANUP_WORKFLOW.read_text(encoding="utf-8")
@@ -46,22 +46,8 @@ class TestRepositoryHygiene(unittest.TestCase):
         if node is None:
             self.skipTest("Node.js is not installed in this environment")
 
-        lines = CLEANUP_WORKFLOW.read_text(encoding="utf-8").splitlines()
-        marker = next(i for i, line in enumerate(lines) if line.strip() == "script: |")
-        marker_indent = len(lines[marker]) - len(lines[marker].lstrip())
-        script_lines = []
-        for line in lines[marker + 1:]:
-            if line.strip():
-                indent = len(line) - len(line.lstrip())
-                if indent <= marker_indent:
-                    break
-                script_lines.append(line[marker_indent + 2:])
-            else:
-                script_lines.append("")
-
-        script = "\n".join(script_lines).strip() + "\n"
         with tempfile.NamedTemporaryFile(mode="w", suffix=".js", encoding="utf-8") as handle:
-            handle.write(script)
+            handle.write(cleanup_script())
             handle.flush()
             result = subprocess.run(
                 [node, "--check", handle.name],
@@ -69,6 +55,65 @@ class TestRepositoryHygiene(unittest.TestCase):
                 text=True,
                 check=False,
             )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cleanup_preserves_stacked_bases_and_requires_exact_lease(self):
+        import json
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node.js is not installed in this environment")
+        fixture = r"""
+const assert = require("node:assert/strict");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const sha = "a".repeat(40);
+const trunk = "b".repeat(40);
+const ref = suffix => "fix/" + suffix;
+const pull = (head, base) => ({
+  head: { ref: ref(head), repo: { full_name: "owner/repo" } },
+  base: { ref: ref(base), repo: { full_name: "owner/repo" } }
+});
+const branches = ["base", "head", "unique", "moved", "protected", "integrated"].map(
+  (suffix, index) => ({ ref: ref(suffix), sha: index === 2 ? "c".repeat(40) : sha }));
+const deletions = [];
+const github = {
+  paginate: async () => [pull("head", "base")],
+  rest: { pulls: { list: "pulls" }, repos: {
+    get: async () => ({ data: { default_branch: "main" } }),
+    compareCommits: async ({ base, head }) => {
+      assert.equal(base, trunk);
+      assert.match(head, /^[a-f0-9]{40}$/);
+      return { data: { ahead_by: Number(head !== sha) } };
+    },
+    getBranch: async ({ branch }) => ({ data: {
+      protected: branch === ref("protected"),
+      commit: { sha: branch === "main" || branch === ref("moved") ? trunk :
+        branches.find(item => item.ref === branch).sha }
+    } })
+  } }
+};
+const run = new AsyncFunction("github", "context", "core", "exec", SOURCE);
+const context = { repo: { owner: "owner", repo: "repo" }, ref: "refs/heads/main" };
+const core = { info() {}, warning() {} };
+const exec = { exec: async (name, args) => { deletions.push([name, ...args]); return 0; } };
+(async () => {
+  process.env.REVIEWED_BRANCHES = JSON.stringify(branches);
+  await assert.rejects(run(github, { ...context, ref: "refs/heads/other" }, core, exec));
+  assert.deepEqual(deletions, []);
+  process.env.REVIEWED_BRANCHES = JSON.stringify([...branches, branches[0]]);
+  await assert.rejects(run(github, context, core, exec));
+  assert.deepEqual(deletions, []);
+  process.env.REVIEWED_BRANCHES = JSON.stringify(branches);
+  await run(github, context, core, exec);
+  const target = "refs/heads/fix/integrated";
+  assert.deepEqual(deletions, [["git", "push", "--force-with-lease=" + target + ":" +
+    sha, "origin", ":" + target]]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(
+            [node, "-"], input="const SOURCE = " + json.dumps(cleanup_script()) + ";\n" + fixture,
+            capture_output=True, text=True, check=False,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_speed_profile_workflow_path_filters_are_current_and_deduplicated(self):
