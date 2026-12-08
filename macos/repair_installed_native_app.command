@@ -23,6 +23,22 @@ fail() {
   exit 1
 }
 
+# A hard interruption between the two renames can leave only the backup.
+# Report every candidate and stop before doing any repair work.
+if [[ ! -e "$APP_TARGET" && ! -L "$APP_TARGET" ]]; then
+  recovery_found=false
+  for recovery_dir in "${APP_TARGET%/*}"/.vce-repair.*; do
+    if [[ -d "$recovery_dir" && ! -L "$recovery_dir" &&
+          -d "$recovery_dir/previous.app" && ! -L "$recovery_dir/previous.app" ]]; then
+      printf 'Резервная копия приложения: %s\n' "$recovery_dir/previous.app"
+      recovery_found=true
+    fi
+  done
+  if "$recovery_found"; then
+    fail "Приложение отсутствует. Сначала восстанови исходный пакет из указанной резервной копии."
+  fi
+fi
+
 [[ -d "$APP_TARGET/Contents" && ! -L "$APP_TARGET" ]] || fail "Не найден самостоятельный пакет $APP_TARGET."
 [[ -d "$RESOURCE_DIR" ]] || fail "В приложении отсутствует Contents/Resources."
 [[ -f "$RESOURCE_DIR/start_server.command" ]] || fail "В приложении отсутствует start_server.command."

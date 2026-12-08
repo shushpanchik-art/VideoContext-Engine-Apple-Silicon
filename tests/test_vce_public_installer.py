@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 import os
 import shlex
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -79,7 +80,7 @@ class FullDistributionInstallerTests(unittest.TestCase):
         self.assertIn("VideoContext-Engine", script)
 
     def test_native_repair_only_replaces_and_opens_a_verified_copy(self):
-        for scenario in ("invalid_signature", "success", "replace_failed", "open_failed"):
+        for scenario in ("invalid_signature", "success", "replace_failed", "open_failed", "swap_interrupted"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as scratch:
                 root = Path(scratch)
                 app = root / "VideoContext Engine.app"
@@ -119,7 +120,12 @@ fi''')
                 shim("open", '''[[ "$(cat "$1/Contents/MacOS/VideoContextStatusBar")" == "new binary" ]]
 printf opened > "$OPEN_MARKER"
 [[ "$SCENARIO" != open_failed ]]''')
-                shim("mv", '''if [[ "$SCENARIO" == replace_failed && "$1" == *"/.vce-repair."*/"VideoContext Engine.app" ]]; then
+                shim("mv", '''if [[ "$SCENARIO" == swap_interrupted && "$2" == */previous.app ]]; then
+  /bin/mv "$@"
+  kill -KILL "$PPID"
+  exit 0
+fi
+if [[ "$SCENARIO" == replace_failed && "$1" == *"/.vce-repair."*/"VideoContext Engine.app" ]]; then
   exit 1
 fi
 exec /bin/mv "$@"''')
@@ -138,12 +144,28 @@ exec /bin/mv "$@"''')
                 repair.write_text(source)
                 marker = root / "opened"
                 env = {**os.environ, "PATH": str(shim_dir) + os.pathsep + os.environ["PATH"],
-                       "HOME": str(root), "OPEN_MARKER": str(marker), "SCENARIO": scenario,
+                       "HOME": str(root), "TMPDIR": str(root), "OPEN_MARKER": str(marker), "SCENARIO": scenario,
                        "SIGN_VALID": str(int(scenario != "invalid_signature"))}
                 result = subprocess.run(
                     ["bash", str(repair)], input="INSTALL\n", env=env,
                     capture_output=True, text=True, timeout=15,
                 )
+                if scenario == "swap_interrupted":
+                    self.assertEqual(result.returncode, -signal.SIGKILL, result.stdout + result.stderr)
+                    self.assertFalse(app.exists())
+                    [previous] = root.glob(".vce-repair.*/previous.app")
+                    rerun = subprocess.run(
+                        ["bash", str(repair)], input="INSTALL\n", env=env,
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertNotEqual(rerun.returncode, 0)
+                    self.assertIn(str(previous), rerun.stdout)
+                    self.assertIn("Сначала восстанови исходный пакет", rerun.stdout)
+                    self.assertFalse(app.exists())
+                    self.assertFalse(marker.exists())
+                    self.assertEqual((previous / "Contents/MacOS/VideoContextStatusBar").read_text(), "old binary")
+                    self.assertEqual((previous / "Contents/Resources/start_server.command").read_text(), "old launcher")
+                    continue
                 if scenario in ("success", "open_failed"):
                     self.assertEqual(result.returncode, int(scenario == "open_failed"),
                                      result.stdout + result.stderr)
