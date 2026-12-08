@@ -1,154 +1,103 @@
-name: Cleanup merged and fully integrated topic branches
+name: Cleanup reviewed integrated topic branches
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+    inputs:
+      branches:
+        description: 'Reviewed JSON array of entries {"ref":"fix/topic","sha":"40-character commit"}'
+        required: true
+        type: string
 
 permissions:
   contents: write
   pull-requests: read
 
+concurrency:
+  group: vce-reviewed-topic-cleanup
+  cancel-in-progress: false
+
 jobs:
   cleanup:
-    name: Delete merged or obsolete integrated topic branches
+    name: Delete only reviewed branches already in the default branch
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Delete merged PR branches and orphaned branches already in main
-        uses: actions/github-script@v7
+      - uses: actions/github-script@v7
+        env:
+          REVIEWED_BRANCHES: ${{ inputs.branches }}
         with:
           script: |
             const { owner, repo } = context.repo;
+            const repositoryName = `${owner}/${repo}`;
             const { data: repository } = await github.rest.repos.get({ owner, repo });
             const defaultBranch = repository.default_branch;
-
-            const [closedPulls, openPulls, branches] = await Promise.all([
-              github.paginate(github.rest.pulls.list, {
-                owner, repo, state: "closed", per_page: 100
-              }),
-              github.paginate(github.rest.pulls.list, {
-                owner, repo, state: "open", per_page: 100
-              }),
-              github.paginate(github.rest.repos.listBranches, {
-                owner, repo, per_page: 100
-              })
-            ]);
-
-            const repositoryName = `${owner}/${repo}`;
-            const openHeads = new Set(openPulls
-              .filter(pr => pr.head.repo?.full_name === repositoryName)
-              .map(pr => pr.head.ref));
-            const openBases = new Set(openPulls
-              .filter(pr => pr.base.repo?.full_name === repositoryName)
-              .map(pr => pr.base.ref));
-            const hasDependency = (pr, ref) =>
-              (pr.head.repo?.full_name === repositoryName && pr.head.ref === ref) ||
-              (pr.base.repo?.full_name === repositoryName && pr.base.ref === ref);
-            // Keep the exact merged PR head SHA. A topic branch name may be
-            // reused later; never delete a newer tip merely because an older PR
-            // with the same branch name was merged.
-            const mergedHeads = new Map();
-
-            for (const pr of closedPulls) {
-              if (!pr.merged_at || pr.base.repo?.full_name !== repositoryName ||
-                  pr.base.ref !== defaultBranch) continue;
-              if (pr.head.repo?.full_name !== `${owner}/${repo}`) continue;
-              if (!pr.head.ref || pr.head.ref === defaultBranch) continue;
-              if (openHeads.has(pr.head.ref)) continue;
-              const shas = mergedHeads.get(pr.head.ref) || new Set();
-              shas.add(pr.head.sha);
-              mergedHeads.set(pr.head.ref, shas);
+            if (context.ref !== `refs/heads/${defaultBranch}`) {
+              throw new Error("Run cleanup from the default branch");
             }
 
-            const branchesByName = new Map(branches.map(branch => [branch.name, branch]));
-
-            const deleted = new Set();
-
-            async function deleteBranch(ref, expectedSha, reason) {
-              try {
-                const currentPulls = await github.paginate(github.rest.pulls.list, {
-                  owner, repo, state: "open", per_page: 100
-                });
-                if (currentPulls.some(pr => hasDependency(pr, ref))) {
-                  core.info(`Preserved branch with an open PR dependency: ${ref}`);
-                  return;
-                }
-                const { data: current } = await github.rest.repos.getBranch({
-                  owner, repo, branch: ref
-                });
-                if (current.protected || current.commit.sha !== expectedSha) {
-                  core.info(`Preserved branch changed during cleanup: ${ref}`);
-                  return;
-                }
-                const target = `refs/heads/${ref}`;
-                const code = await exec.exec("git", [
-                  "push", `--force-with-lease=${target}:${expectedSha}`, "origin", `:${target}`
-                ], { ignoreReturnCode: true });
-                if (code !== 0) {
-                  core.warning(`Branch deletion rejected; kept ${ref}`);
-                  return;
-                }
-                deleted.add(ref);
-                core.info(`Deleted topic branch: ${ref} (${reason})`);
-              } catch (error) {
-                if (error.status === 404 || error.status === 422) {
-                  core.info(`Branch absent/protected/not deletable: ${ref}`);
-                  return;
-                }
-                throw error;
-              }
-            }
-
-            // First: delete a merged PR branch only if the current branch tip
-            // still equals the exact SHA merged by that PR. If its name was
-            // reused and advanced, leave it for the zero-ahead check below.
-            for (const [ref, mergedShas] of [...mergedHeads.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-              const branch = branchesByName.get(ref);
-              if (!branch || branch.protected || openHeads.has(ref) || openBases.has(ref)) continue;
-              if (!mergedShas.has(branch.commit.sha)) {
-                core.info(`Preserved reused branch with a newer tip: ${ref}`);
-                continue;
-              }
-              await deleteBranch(ref, branch.commit.sha, "PR merged to default; branch tip unchanged");
-            }
-
-            // Second: clean abandoned refs whose commits are already reachable
-            // from main. Limit this to topic prefixes; preserve release/maintenance
-            // branches, the default branch, protected branches and every open PR.
             const topicPrefixes = [
               "chore/", "fix/", "feature/", "docs/", "test/",
               "perf/", "refactor/", "hotfix/", "benchmark/"
             ];
-
-            for (const branch of branches.sort((a, b) => a.name.localeCompare(b.name))) {
-              const ref = branch.name;
-              if (!ref || ref === defaultBranch) continue;
-              if (branch.protected) {
-                core.info(`Preserved protected branch: ${ref}`);
-                continue;
-              }
-              if (openHeads.has(ref) || openBases.has(ref) || deleted.has(ref)) {
-                core.info(`Preserved open-PR or already handled branch: ${ref}`);
-                continue;
-              }
-              if (!topicPrefixes.some(prefix => ref.startsWith(prefix))) continue;
-
-              const comparison = await github.rest.repos.compareCommits({
-                owner,
-                repo,
-                base: defaultBranch,
-                head: ref
-              });
-
-              // ahead_by === 0 means the topic branch has no commit absent from
-              // main. Behind branches are safe to delete; ahead branches are kept.
-              if (comparison.data.ahead_by !== 0) {
-                core.info(`Preserved branch with unique commits: ${ref} (ahead_by=${comparison.data.ahead_by})`);
-                continue;
-              }
-
-              await deleteBranch(ref, branch.commit.sha, `fully integrated (behind_by=${comparison.data.behind_by})`);
+            const branches = JSON.parse(process.env.REVIEWED_BRANCHES);
+            if (!Array.isArray(branches) || branches.length === 0) {
+              throw new Error("An explicit non-empty branch list is required");
             }
+            const seen = new Set();
+            for (const entry of branches) {
+              if (!entry || typeof entry.ref !== "string" || typeof entry.sha !== "string" ||
+                  !/^[0-9a-f]{40}$/.test(entry.sha) || !/^[A-Za-z0-9._/-]+$/.test(entry.ref) ||
+                  entry.ref === defaultBranch ||
+                  !topicPrefixes.some(prefix => entry.ref.startsWith(prefix)) ||
+                  seen.has(entry.ref)) {
+                throw new Error("Invalid or repeated reviewed branch in input");
+              }
+              seen.add(entry.ref);
+            }
+            const hasDependency = (pr, ref) =>
+              (pr.head.repo?.full_name === repositoryName && pr.head.ref === ref) ||
+              (pr.base.repo?.full_name === repositoryName && pr.base.ref === ref);
 
-            core.info(`Deleted ${deleted.size} topic branch(es); preserved default, protected, open-PR and divergent branches.`);
+            for (const { ref, sha } of branches) {
+              try {
+                const { data: branch } = await github.rest.repos.getBranch({
+                  owner, repo, branch: ref
+                });
+                if (branch.protected || branch.commit.sha !== sha) {
+                  core.warning(`Preserved protected or changed branch: ${ref}`);
+                  continue;
+                }
+                const { data: trunk } = await github.rest.repos.getBranch({
+                  owner, repo, branch: defaultBranch
+                });
+                const comparison = await github.rest.repos.compareCommits({
+                  owner, repo, base: trunk.commit.sha, head: sha
+                });
+                if (comparison.data.ahead_by !== 0) {
+                  core.warning(`Preserved branch with unique commits: ${ref}`);
+                  continue;
+                }
+                const open = await github.paginate(github.rest.pulls.list, {
+                  owner, repo, state: "open", per_page: 100
+                });
+                if (open.some(pr => hasDependency(pr, ref))) {
+                  core.warning(`Preserved branch with an open PR dependency: ${ref}`);
+                  continue;
+                }
+                const target = `refs/heads/${ref}`;
+                const code = await exec.exec("git", [
+                  "push", `--force-with-lease=${target}:${sha}`, "origin", `:${target}`
+                ], { ignoreReturnCode: true });
+                if (code !== 0) {
+                  core.warning(`Branch deletion rejected; kept ${ref}`);
+                  continue;
+                }
+                core.info(`Deleted reviewed integrated branch: ${ref} at ${sha}`);
+              } catch (error) {
+                if (error.status === 404 || error.status === 422) {
+                  core.warning(`Branch absent or not verifiable: ${ref}`);
+                  continue;
+                }
+                throw error;
+              }
+            }
