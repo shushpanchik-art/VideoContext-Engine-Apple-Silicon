@@ -79,8 +79,8 @@ class FullDistributionInstallerTests(unittest.TestCase):
         self.assertIn("VideoContext-Engine", script)
 
     def test_native_repair_only_replaces_and_opens_a_verified_copy(self):
-        for valid in (False, True):
-            with self.subTest(valid=valid), tempfile.TemporaryDirectory() as scratch:
+        for scenario in ("invalid_signature", "success", "replace_failed", "open_failed"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as scratch:
                 root = Path(scratch)
                 app = root / "VideoContext Engine.app"
                 resources = app / "Contents/Resources"
@@ -117,13 +117,19 @@ else
   printf seal > "$target/Contents/_CodeSignature/CodeResources"
 fi''')
                 shim("open", '''[[ "$(cat "$1/Contents/MacOS/VideoContextStatusBar")" == "new binary" ]]
-printf opened > "$OPEN_MARKER"''')
+printf opened > "$OPEN_MARKER"
+[[ "$SCENARIO" != open_failed ]]''')
+                shim("mv", '''if [[ "$SCENARIO" == replace_failed && "$1" == *"/.vce-repair."*/"VideoContext Engine.app" ]]; then
+  exit 1
+fi
+exec /bin/mv "$@"''')
                 source = APP_REPAIR.read_text(encoding="utf-8").replace(
                     '"/Applications/VideoContext Engine.app"', shlex.quote(str(app)))
                 for command, replacement in {
                     "/usr/sbin/lsof": "absent", "/usr/bin/pgrep": "absent",
                     "/usr/bin/ditto": "ditto", "/usr/libexec/PlistBuddy": "quiet",
                     "/usr/bin/xattr": "quiet", "/usr/bin/codesign": "codesign",
+                    "/bin/mv": "mv",
                     "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister":
                         "quiet",
                 }.items():
@@ -132,20 +138,27 @@ printf opened > "$OPEN_MARKER"''')
                 repair.write_text(source)
                 marker = root / "opened"
                 env = {**os.environ, "PATH": str(shim_dir) + os.pathsep + os.environ["PATH"],
-                       "HOME": str(root), "OPEN_MARKER": str(marker), "SIGN_VALID": str(int(valid))}
+                       "HOME": str(root), "OPEN_MARKER": str(marker), "SCENARIO": scenario,
+                       "SIGN_VALID": str(int(scenario != "invalid_signature"))}
                 result = subprocess.run(
                     ["bash", str(repair)], input="INSTALL\n", env=env,
                     capture_output=True, text=True, timeout=15,
                 )
-                if valid:
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if scenario in ("success", "open_failed"):
+                    self.assertEqual(result.returncode, int(scenario == "open_failed"),
+                                     result.stdout + result.stderr)
                     self.assertEqual(binary.read_text(), "new binary")
                     self.assertTrue(marker.exists())
                     [previous] = root.glob(".vce-repair.*/previous.app")
                     self.assertEqual((previous / "Contents/MacOS/VideoContextStatusBar").read_text(), "old binary")
+                    if scenario == "open_failed":
+                        self.assertIn(str(previous), result.stdout)
+                        self.assertNotIn("✅ Готово", result.stdout)
                 else:
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("Подпись копии не прошла проверку", result.stdout)
+                    message = ("Подпись копии не прошла проверку" if scenario == "invalid_signature"
+                               else "Исходное приложение восстановлено")
+                    self.assertIn(message, result.stdout)
                     self.assertEqual(binary.read_text(), "old binary")
                     self.assertEqual((resources / "start_server.command").read_text(), "old launcher")
                     self.assertFalse(marker.exists())

@@ -95,7 +95,7 @@ if ! sudo /bin/mv "$APP_STAGED" "$APP_TARGET"; then
 fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_TARGET" >/dev/null 2>&1 || true
 echo "[6/6] Запуск приложения и очистка старых процессов…"
-open "$APP_TARGET"
+open "$APP_TARGET" || fail "Не удалось открыть проверенное приложение. Предыдущий пакет: $PREVIOUS"
 
 echo
 echo "✅ Готово. При закрытии приложения сервер будет завершаться."
