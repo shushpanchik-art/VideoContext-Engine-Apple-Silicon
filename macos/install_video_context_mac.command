@@ -93,6 +93,9 @@ fi
 chmod 755 "$STATUS_BINARY" "$APP_STAGED/Contents/Resources/start_server.command"
 /usr/bin/xattr -cr "$APP_STAGED"
 /usr/bin/codesign --force --deep --sign - "$APP_STAGED"
+# codesign can inherit a restrictive umask. The installed seal must be readable.
+chmod 755 "$APP_STAGED/Contents/_CodeSignature"
+chmod 644 "$APP_STAGED/Contents/_CodeSignature/CodeResources"
 /usr/bin/codesign --verify --deep --strict "$APP_STAGED"
 # A Finder alias follows an inode when the old bundle moves into backup.
 # Record only an existing alias to this exact app; leave all other items alone.
