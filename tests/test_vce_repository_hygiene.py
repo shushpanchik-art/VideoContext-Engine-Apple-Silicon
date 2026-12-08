@@ -12,6 +12,13 @@ COMMIT_INFO = ROOT / "COMMIT_INFO.txt"
 TEST_STATUS = ROOT / "TEST_STATUS.md"
 
 
+def cleanup_script():
+    lines = CLEANUP_WORKFLOW.read_text(encoding="utf-8").splitlines()
+    marker = next(i for i, line in enumerate(lines) if line.strip() == "script: |")
+    indent = len(lines[marker]) - len(lines[marker].lstrip()) + 2
+    return "\n".join(line[indent:] for line in lines[marker + 1:]).strip() + "\n"
+
+
 class TestRepositoryHygiene(unittest.TestCase):
     def test_cleanup_preserves_default_protected_and_open_pr_branches(self):
         workflow = CLEANUP_WORKFLOW.read_text(encoding="utf-8")
@@ -46,22 +53,8 @@ class TestRepositoryHygiene(unittest.TestCase):
         if node is None:
             self.skipTest("Node.js is not installed in this environment")
 
-        lines = CLEANUP_WORKFLOW.read_text(encoding="utf-8").splitlines()
-        marker = next(i for i, line in enumerate(lines) if line.strip() == "script: |")
-        marker_indent = len(lines[marker]) - len(lines[marker].lstrip())
-        script_lines = []
-        for line in lines[marker + 1:]:
-            if line.strip():
-                indent = len(line) - len(line.lstrip())
-                if indent <= marker_indent:
-                    break
-                script_lines.append(line[marker_indent + 2:])
-            else:
-                script_lines.append("")
-
-        script = "\n".join(script_lines).strip() + "\n"
         with tempfile.NamedTemporaryFile(mode="w", suffix=".js", encoding="utf-8") as handle:
-            handle.write(script)
+            handle.write(cleanup_script())
             handle.flush()
             result = subprocess.run(
                 [node, "--check", handle.name],
@@ -69,6 +62,57 @@ class TestRepositoryHygiene(unittest.TestCase):
                 text=True,
                 check=False,
             )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cleanup_preserves_stacked_bases_and_requires_exact_lease(self):
+        import json
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node.js is not installed in this environment")
+        fixture = r"""
+const assert = require("node:assert/strict");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const pull = (head, base, merged_at = null) => ({
+  head: { ref: head, sha: "a".repeat(40), repo: { full_name: "owner/repo" } },
+  base: { ref: base, repo: { full_name: "owner/repo" } }, merged_at
+});
+const open = [pull("fix/child", "fix/base"), pull("fix/other", "fix/orphan-base")];
+const closed = [pull("fix/base", "main", "date"), pull("fix/stack-only", "fix/old-base", "date")];
+const refs = ["base", "orphan-base", "stack-only", "late-base", "moved", "integrated"];
+const branch = suffix => ({ name: "fix/" + suffix, commit: { sha: "a".repeat(40) } });
+let openReads = 0;
+const deletions = [];
+const github = {
+  paginate: async (method, params) => method === "branches" ? refs.map(branch) :
+    params.state === "closed" ? closed :
+    ++openReads === 1 ? open : [...open, pull("fix/new-child", "fix/late-base")],
+  rest: {
+    pulls: { list: "pulls" },
+    repos: {
+      get: async () => ({ data: { default_branch: "main" } }),
+      listBranches: "branches",
+      compareCommits: async ({ head }) => ({ data: { ahead_by: Number(head === "fix/stack-only") } }),
+      getBranch: async ({ branch: ref }) => ({ data: {
+        commit: { sha: (ref === "fix/moved" ? "b" : "a").repeat(40) }
+      } })
+    },
+    git: { deleteRef: async ({ ref }) => deletions.push(["unconditional", ref]) }
+  }
+};
+const run = new AsyncFunction("github", "context", "core", "exec", SOURCE);
+run(github, { repo: { owner: "owner", repo: "repo" } }, { info() {}, warning() {} }, {
+  exec: async (name, args) => { deletions.push([name, ...args]); return 0; }
+}).then(() => {
+  const target = "refs/heads/fix/integrated";
+  assert.deepEqual(deletions, [["git", "push", "--force-with-lease=" + target + ":" +
+    "a".repeat(40), "origin", ":" + target]]);
+}).catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(
+            [node, "-"], input="const SOURCE = " + json.dumps(cleanup_script()) + ";\n" + fixture,
+            capture_output=True, text=True, check=False,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_speed_profile_workflow_path_filters_are_current_and_deduplicated(self):
