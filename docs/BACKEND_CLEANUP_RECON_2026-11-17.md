@@ -34,7 +34,7 @@ Baseline suite: 278 unittest tests passed before changes. Add executable extract
 
 Not run: native Swift compile (unchanged), real complete video requests across CPU/MPS/MLX/llama.cpp, Metal allocation/performance tests, live cancellation and RAM matrix. AST tests are deliberately model-free and do not establish end-to-end output quality or GPU stability. Before deploying, run short isolated whisper_ocr and ocr_only requests with Text LLM off, assert valid final artifacts and zero MLX imports, then explicitly enabled MLX smoke/cleanup and RAM+→RAM− lifecycle acceptance. Do not interpret the no-import fix as repairing the underlying native initializer or permitting repeated deliberate imports after a failure.
 
-## Isolated acceptance, 2026-11-17
+## Historical isolated acceptance, 2026-11-17 (#61)
 
 Performed after the owner explicitly authorized testing during active host use. The tracked branch was exported to a private temporary directory with independent settings, cwd, TMPDIR and a loopback-only server on a separate port. The installed runtime/settings were not changed. Existing Python 3.11.18 dependencies and cached Whisper medium were reused; CPU thread count was limited to one. No model downloads, user video, or production server were used. An initial harness configuration typo (`mlx` instead of the declared `mlx_metal`) was corrected before acceptance; it was a harness startup failure, not a product defect.
 
@@ -45,7 +45,7 @@ Performed after the owner explicitly authorized testing during active host use. 
 - Server completed application shutdown. Python emitted a warning about one leaked multiprocessing semaphore; subsequent controlled investigation below traces this warning to signal termination of a tqdm lock; it is not evidence of MLX initialization or SIGABRT.
 - Separate short-lived native smoke: actual MLX CPU and GPU evaluation of `[1,2,3] * 2` each produced `[2,4,6]`; the real extracted cleanup function bodies ran against loaded MLX successfully. Exit 0, stderr empty. No model inference or deliberate failed-import retry was performed in this smoke.
 
-The host was active and swapping before/during the test. These runs establish bounded functional acceptance only; their durations must not be used as comparative performance evidence. A full real-model MLX/VLM pipeline, live cancellation, RAM+→RAM− hardware lifecycle, broad backend matrix, and long-run/native initialization stability remain unverified. PR remains draft pending that broader acceptance decision; do not interpret one native smoke as a fix for every native initializer failure.
+The host was active and swapping before/during the test. These runs establish bounded functional acceptance only; their durations must not be used as comparative performance evidence. A full real-model MLX/VLM pipeline, live cancellation, RAM+→RAM− hardware lifecycle, broad backend matrix, and long-run/native initialization stability remain unverified. These results are for the historical #61 branch and its dependency environment. They do not qualify the current release or establish that every native initializer failure is fixed.
 
 
 ## Semaphore warning investigation
