@@ -74,6 +74,18 @@ class FullDistributionInstallerTests(unittest.TestCase):
         self.assertIn("VCE_PROJECT_DIR", script)
         self.assertIn("VideoContext-Engine", script)
 
+    def test_native_repair_checks_readable_signature_before_opening_app(self):
+        script = APP_REPAIR.read_text(encoding="utf-8")
+        signing = script.index('/usr/bin/codesign --force --deep --sign - "$APP_TARGET"')
+        directory = script.index('chmod 755 "$APP_TARGET/Contents/_CodeSignature"')
+        resources = script.index('chmod 644 "$APP_TARGET/Contents/_CodeSignature/CodeResources"')
+        verification = script.index('/usr/bin/codesign --verify --deep --strict "$APP_TARGET" || fail')
+        launch = script.index('open "$APP_TARGET"')
+        self.assertLess(signing, directory)
+        self.assertLess(directory, resources)
+        self.assertLess(resources, verification)
+        self.assertLess(verification, launch)
+
     def test_documentation_has_one_command_and_model_download_boundary(self):
         readme = README.read_text(encoding="utf-8")
         doc = INSTALL_DOC.read_text(encoding="utf-8")
