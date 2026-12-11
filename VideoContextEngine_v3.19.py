@@ -1398,6 +1398,54 @@ def compute_hsv_histogram(frame_bgr: np.ndarray) -> np.ndarray:
     return hist.flatten()
 
 
+
+def _vce_verified_single_scene_end(video_path, last_pts, fps):
+    """Reconcile anomalous decoded PTS with the final displayed video packet."""
+    ffprobe = _vce_which_binary("ffprobe")
+    if not ffprobe or not np.isfinite(last_pts) or last_pts <= 0:
+        return None
+    # Seek near the observed tail. If the container cannot service that seek
+    # quickly or exactly, preserve the normal scene result rather than guess.
+    lookback = min(2.0, max(1.0, 4.0 / fps))
+    # Read through EOF: stopping after a fixed span could accept an
+    # earlier packet before a second large gap or a late decoded frame.
+    interval = f"{max(0.0, last_pts - lookback):.6f}%"
+    try:
+        probe = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-read_intervals", interval, "-show_entries",
+             "stream=start_time:packet=pts_time,duration_time,flags",
+             "-of", "json", str(video_path)],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        if probe.returncode != 0:
+            return None
+        data = json.loads(probe.stdout)
+        origin = float(data["streams"][0]["start_time"])
+        if not np.isfinite(origin):
+            return None
+        latest = None
+        spans = set()
+        for packet in data["packets"]:
+            if "D" in packet.get("flags", "") or packet.get("pts_time") in (None, "N/A"):
+                continue
+            pts = float(packet["pts_time"]) - origin
+            if not np.isfinite(pts) or (latest is not None and pts < latest):
+                continue
+            if latest is None or pts > latest:
+                latest, spans = pts, set()
+            duration = packet.get("duration_time")
+            span = float(duration) if duration not in (None, "N/A") else None
+            spans.add(span if span is not None and np.isfinite(span) and span > 0 else None)
+        if latest is None or abs(latest - last_pts) > _VCE_TESSERACT_CLOCK_TOLERANCE or len(spans) != 1:
+            return None
+        span = spans.pop()
+        end = latest + span if span is not None else None
+        return end if end is not None and np.isfinite(end) else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
 def detect_scenes(
     video_path: str,
     threshold: float,
@@ -1411,12 +1459,13 @@ def detect_scenes(
         raise ValueError("Could not read the video.")
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    frame_interval = int(fps)
+    frame_interval = max(1, int(fps))
     scenes = []
     last_hist = None
     start_sec = 0.0
     prev_sec = 0.0
     frame_idx = 0
+    last_pts = None
     if tesseract_scene_clock is not None:
         tesseract_scene_clock.update(fps=fps, aligned=np.isfinite(fps) and fps > 0, max_drift=0.0)
 
@@ -1425,9 +1474,12 @@ def detect_scenes(
         if not ret:
             break
 
+        # Once a cut exists we keep the legacy coordinate system; do not
+        # mix PTS-based tails with already-emitted frame-index scene boundaries.
+        if not scenes or (tesseract_scene_clock is not None and tesseract_scene_clock["aligned"]):
+            last_pts = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
         if tesseract_scene_clock is not None and tesseract_scene_clock["aligned"]:
-            actual_sec = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
-            drift = abs(actual_sec - frame_idx / fps)
+            drift = abs(last_pts - frame_idx / fps)
             if not np.isfinite(drift) or drift > _VCE_TESSERACT_CLOCK_TOLERANCE:
                 tesseract_scene_clock["aligned"] = False
             else:
@@ -1454,10 +1506,17 @@ def detect_scenes(
 
         frame_idx += 1
 
+    cap.release()
+    if not scenes and frame_idx > 1 and last_pts is not None:
+        nominal_last_pts = (frame_idx - 1) / fps
+        if (np.isfinite(last_pts) and last_pts > nominal_last_pts + 1.0 / fps
+                and last_pts < max_duration):
+            verified_end = _vce_verified_single_scene_end(video_path, last_pts, fps)
+            if verified_end is not None and start_sec < verified_end <= max_duration:
+                prev_sec = verified_end
     if prev_sec > start_sec:
         scenes.append({"start": start_sec, "end": prev_sec})
 
-    cap.release()
     if tesseract_scene_clock is not None:
         tesseract_scene_clock["decoded_frames"] = frame_idx
     return scenes
