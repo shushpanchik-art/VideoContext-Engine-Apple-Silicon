@@ -133,9 +133,9 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
                   let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .newlines),
                   !path.isEmpty,
                   !path.contains("\n") else { return nil }
-            let url = URL(fileURLWithPath: path).standardizedFileURL
-            guard FileManager.default.fileExists(atPath: url.appendingPathComponent("VideoContextEngine_v3.19.py").path) else { return nil }
-            return url.path
+            guard let directory = canonicalFilePath(path),
+                  FileManager.default.fileExists(atPath: directory + "/VideoContextEngine_v3.19.py") else { return nil }
+            return directory
         } catch {
             NSLog("[VCE lifecycle] Unable to resolve engine path: %@", error.localizedDescription)
             return nil
@@ -355,8 +355,8 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
               pinned.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
             throw NSError(domain: "VCEIdentity", code: 1)
         }
-        let engine = URL(fileURLWithPath: directory).appendingPathComponent("VideoContextEngine_v3.19.py").resolvingSymlinksInPath().path
-        guard fileSHA256(engine) == pinned else { throw NSError(domain: "VCEIdentity", code: 2) }
+        guard let engine = canonicalFilePath(directory + "/VideoContextEngine_v3.19.py"),
+              fileSHA256(engine) == pinned else { throw NSError(domain: "VCEIdentity", code: 2) }
         expectedEngine = engine
         expectedRevision = pinned
         let process = Process()
@@ -486,13 +486,19 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
     }
 }
 
+// Match Python Path.resolve() rather than Foundation's preferred /tmp spelling.
+func canonicalFilePath(_ path: String) -> String? {
+    guard let resolved = realpath(path, nil) else { return nil }
+    defer { free(resolved) }
+    return String(cString: resolved)
+}
+
 func privateVerificationHome(_ path: String) -> URL? {
     let url = URL(fileURLWithPath: path, isDirectory: true)
     var attributes = stat()
-    guard url.deletingLastPathComponent().path == "/private/tmp",
+    guard path == "/private/tmp/" + url.lastPathComponent,
           url.lastPathComponent.hasPrefix("vce-verify-home."),
-          url.standardizedFileURL.path == path,
-          url.resolvingSymlinksInPath().path == path,
+          canonicalFilePath(path) == path,
           lstat(path, &attributes) == 0,
           attributes.st_uid == geteuid(),
           attributes.st_mode & 0o177777 == 0o040700,
