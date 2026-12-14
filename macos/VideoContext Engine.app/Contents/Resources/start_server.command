@@ -3,9 +3,10 @@ set -u
 SCRIPT_DIR="$(cd "$(/usr/bin/dirname "$0")" && pwd -P)" || exit 78
 BUNDLED_ENGINE="$SCRIPT_DIR/Engine"
 PROJECT_PATH_FILE="$HOME/Library/Application Support/VideoContext Engine/project_path"
-if [[ -e "$SCRIPT_DIR/embedded_runtime.py" || -d "$SCRIPT_DIR/runtime" || -d "$BUNDLED_ENGINE" ]]; then
+if [[ "${1:-}" == "--embedded" || -e "$SCRIPT_DIR/embedded_runtime.py" || -d "$SCRIPT_DIR/runtime" || -d "$BUNDLED_ENGINE" ]]; then
   set -e
   umask 077
+  if [[ "${1:-}" == "--embedded" ]]; then shift; fi
   for binary in runtime/bin/python3.11 media/ffmpeg media/ffprobe; do
     [[ -x "$SCRIPT_DIR/$binary" ]] || { echo "Missing $binary" >&2; exit 78; }
   done

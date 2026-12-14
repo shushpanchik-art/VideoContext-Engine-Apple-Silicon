@@ -38,7 +38,11 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
     }
 
     private var serverEnvironment: [String: String] {
-        guard let home = verificationHome else { return ProcessInfo.processInfo.environment }
+        guard let home = verificationHome else {
+            var environment = ProcessInfo.processInfo.environment
+            environment.removeValue(forKey: "VCE_VERIFY_INSTALL")
+            return environment
+        }
         return [
             "HOME": home.path,
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -116,7 +120,7 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
         guard let script = Bundle.main.resourceURL?.appendingPathComponent("start_server.command") else { return nil }
         let resolver = Process()
         resolver.executableURL = URL(fileURLWithPath: "/bin/bash")
-        resolver.arguments = [script.path, "--resolve-project"]
+        resolver.arguments = [script.path, "--embedded", "--resolve-project"]
         resolver.environment = serverEnvironment
         let pipe = Pipe()
         resolver.standardOutput = pipe
@@ -357,7 +361,7 @@ final class VideoContextStatusBar: NSObject, NSApplicationDelegate {
         expectedRevision = pinned
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [scriptPath]
+        process.arguments = [scriptPath, "--embedded"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = logHandle
         process.standardError = logHandle
