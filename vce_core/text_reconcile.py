@@ -78,7 +78,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     import difflib
 
     key_point_limit = 260
-    transcript_note = "Полная реплика сохранена в исходном транскрипте."
+    transcript_note = "Речевой тезис не включён целиком. Полная реплика сохранена в исходном транскрипте."
 
     def _norm(value: Any) -> str:
         return re.sub(r"\W+", " ", str(value or "").casefold(), flags=re.UNICODE).strip()
@@ -156,9 +156,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         return output
 
     result_cues = re.compile(r"не\s*соответ|несоответ|не\s*соответств|нарушен|нарушени|не\s*пройден|ошибк|неверн|не\s*выполн|fail(?:ed)?|error|warning", re.I)
-    result_topic_cues = re.compile(
-        r"не\s*соответ|несоответ|нарушен|нарушени|результат|итог|вывод|заключен|ошибк|предупрежден|warning|error|failed|\bfail\b", re.I
-    )
     technical_cues = re.compile(
         r"\\bxml\\b|экспорт|выгруз|интеграц|импорт|\\bbim\\b|\\bcad\\b|модел|сценар|калькулят|"
         r"провер|функц|продукт|поиск|стандарт|норматив|данн|интерфейс|api\\b|атрибут|классифик|требован",
@@ -182,110 +179,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
 
     payload = dict(payload)
 
-    # Scene enrichment: drop foreign/duplicate scene IDs, keep concise descriptions, add missing scenes.
-    raw_enrichment = payload.get("scene_enrichment", [])
-    enrich_by_id: Dict[int, Dict[str, Any]] = {}
-    for item in raw_enrichment if isinstance(raw_enrichment, list) else []:
-        if not isinstance(item, dict):
-            continue
-        try:
-            sid = int(item.get("scene_id"))
-        except (TypeError, ValueError):
-            continue
-        if sid not in source_by_id or sid in enrich_by_id:
-            continue
-        speech = str(source_by_id[sid].get("audio_transcript") or "")
-        description = str(item.get("improved_description") or "")
-        if _is_speech_excerpt(description, speech):
-            description = _speech_quote(speech, "В речи говорится") or transcript_note
-        points = []
-        for entry in _text_llm_normalize_list(item.get("key_points"), 8):
-            point = " ".join(entry.split())
-            if _is_speech_excerpt(point, speech):
-                point = _speech_quote(speech, "В речи говорится")
-            if point and len(point) <= 180 and point not in points:
-                points.append(point)
-        enrich_by_id[sid] = {
-            "scene_id": sid,
-            "topic": _compact(item.get("topic", ""), 180),
-            "improved_description": _compact(description, 1200),
-            "key_points": points,
-        }
-
-    def _fallback_enrichment(sid: int) -> Dict[str, Any]:
-        seg = source_by_id[sid]
-        src = _field_sources(seg)
-        evidence = " ".join(src.values())
-        if result_topic_cues.search(evidence):
-            topic = "Результат проверки"
-        elif technical_cues.search(evidence):
-            topic = "Технический этап"
-        elif src["speech"]:
-            topic = _compact(re.split(r"[.!?\n]", src["speech"], maxsplit=1)[0], 100) or "Речь в сцене"
-        elif src["ocr"]:
-            topic = "Текст на экране"
-        else:
-            topic = "Визуальное содержание"
-        desc_parts = []
-        if src["visual"]: desc_parts.append("Визуально: " + _compact(src["visual"], 360))
-        if src["speech"]:
-            spoken = _complete_speech(src["speech"])
-            desc_parts.append("Речь: " + spoken if spoken else transcript_note)
-        if src["ocr"]: desc_parts.append("Текст на экране: " + _compact(src["ocr"], 220))
-        points = []
-        if result_topic_cues.search(evidence):
-            points.append("Сцена содержит результат проверки или итоговый вывод.")
-        elif technical_cues.search(evidence):
-            points.append("Сцена показывает технический этап или работу с данными.")
-        elif src["speech"]:
-            points.append("Сцена содержит речевое пояснение.")
-        elif src["ocr"]:
-            points.append("Сцена содержит текстовую информацию на экране.")
-        return {
-            "scene_id": sid,
-            "topic": topic,
-            "improved_description": " ".join(desc_parts) or "В исходных данных недостаточно описательного материала.",
-            "key_points": points,
-        }
-
-    missing = [sid for sid in ordered_ids if sid not in enrich_by_id]
-    if len(ordered_ids) <= 80:
-        for sid in missing:
-            enrich_by_id[sid] = _fallback_enrichment(sid)
-    else:
-        for sid in (ordered_ids[0], ordered_ids[-1]):
-            if sid not in enrich_by_id:
-                enrich_by_id[sid] = _fallback_enrichment(sid)
-
-    # Keep verbose multimodal dumps (OCR/transcript/frame labels) leak into improved_description.
-    description_dump_markers = re.compile(r"\[Кадр\s*\d|Текст на экране\s*:|\bВизуально\s*:|\bРечь\s*:", re.I)
-    for sid, item in enrich_by_id.items():
-        desc = str(item.get("improved_description", "") or "").strip()
-        if not (description_dump_markers.search(desc) or len(desc) > 480 or desc.count("\n") >= 2):
-            continue
-        seg = source_by_id[sid]
-        src = _field_sources(seg)
-        visual = re.sub(r"\[Кадр\s+[^\]]+\]\s*", "", src["visual"], flags=re.I).strip()
-        speech = src["speech"]
-        if visual:
-            desc = _compact(visual, 340)
-        elif speech and len(speech.split()) >= 8:
-            spoken = _complete_speech(speech)
-            desc = "Диктор говорит: " + spoken.rstrip(" .;:") + "." if spoken else transcript_note
-        elif src["ocr"]:
-            desc = "Сцена показывает интерфейс с техническими подписями; подробный OCR сохранён в исходном поле."
-        else:
-            desc = "В исходных материалах недостаточно сведений для более подробного описания сцены."
-        item["improved_description"] = _compact(desc, 430)
-        # Scene-level points should summarize meaning, not contain frame/OCR dumps or generic placeholders.
-        points = item.get("key_points", []) if isinstance(item.get("key_points"), list) else []
-        points = [str(p).strip() for p in points if str(p).strip()]
-        if any(description_dump_markers.search(p) for p in points):
-            points = []
-        item["key_points"] = [_compact(p, 180) for p in points[:3]]
-
-    payload["scene_enrichment"] = [enrich_by_id[sid] for sid in ordered_ids if sid in enrich_by_id]
-
     # Lexical overlap can suggest a rewrite but cannot substantiate a claim.
     # Bind generated wording to exact source text within a single modality.
     def _supports(claim: str, source_text: str) -> bool:
@@ -299,6 +192,83 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         return any(key == _statement_key(statement) for statement in statements)
 
     source_kinds = ("speech", "ocr", "visual", "tags")
+    def _get_supported_sources(claim: str, seg: Dict[str, Any]) -> List[str]:
+        sources = _field_sources(seg)
+        # A screen echo does not remove the surrounding spoken context.
+        if _is_speech_excerpt(claim, sources["speech"]):
+            return []
+        return [kind for kind in source_kinds if _supports(claim, sources[kind])]
+
+    def _grounded(value: Any, seg: Dict[str, Any], limit: int) -> str:
+        text = " ".join(value.split()) if isinstance(value, str) else ""
+        return text if 0 < len(text) <= limit and _get_supported_sources(text, seg) else ""
+
+    def _source_line(value: str) -> str:
+        source = re.sub(r"(?mi)^\[Кадр[ \t]+[^\]\n]+\][ \t]*", "", value)
+        return next((line.strip() for line in source.splitlines() if line.strip()), "")
+
+    def _fallback_enrichment(sid: int) -> Dict[str, Any]:
+        seg = source_by_id[sid]
+        src = _field_sources(seg)
+        visual = _grounded(src["visual"], seg, 360)
+        screen = _grounded(_source_line(src["ocr"]), seg, 220)
+        spoken = _complete_speech(src["speech"])
+        parts = []
+        if visual:
+            parts.append("Визуально: " + visual)
+        if src["speech"]:
+            parts.append("Речь: " + spoken if spoken else transcript_note)
+        if screen:
+            parts.append("Текст на экране: " + screen)
+        if src["speech"]:
+            topic = "Речь в сцене"
+        elif src["ocr"]:
+            topic = "Текст на экране"
+        else:
+            topic = "Визуальное содержание"
+        return {
+            "scene_id": sid,
+            "topic": topic,
+            "improved_description": " ".join(parts) or "В исходных данных недостаточно материала для описания сцены.",
+            "key_points": [],
+        }
+
+    raw_enrichment = payload.get("scene_enrichment", [])
+    enrich_by_id: Dict[int, Dict[str, Any]] = {}
+    for item in raw_enrichment if isinstance(raw_enrichment, list) else []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            sid = int(item.get("scene_id"))
+        except (TypeError, ValueError):
+            continue
+        if sid not in source_by_id or sid in enrich_by_id:
+            continue
+        seg = source_by_id[sid]
+        fallback = _fallback_enrichment(sid)
+        topic = _grounded(item.get("topic"), seg, 180)
+        proposed_description = str(item.get("improved_description") or "")
+        description = _grounded(proposed_description, seg, 480)
+        speech = _field_sources(seg)["speech"]
+        if not description and _is_speech_excerpt(proposed_description, speech):
+            description = _speech_quote(speech, "В речи говорится") or transcript_note
+        points = dict.fromkeys(
+            point for entry in _text_llm_normalize_list(item.get("key_points"), 8)
+            if (point := _grounded(entry, seg, 180))
+        )
+        enrich_by_id[sid] = {
+            "scene_id": sid,
+            "topic": topic or fallback["topic"],
+            "improved_description": description or fallback["improved_description"],
+            "key_points": list(points),
+        }
+
+    fallback_ids = ordered_ids if len(ordered_ids) <= 80 else (ordered_ids[0], ordered_ids[-1])
+    for sid in fallback_ids:
+        if sid not in enrich_by_id:
+            enrich_by_id[sid] = _fallback_enrichment(sid)
+    payload["scene_enrichment"] = [enrich_by_id[sid] for sid in ordered_ids if sid in enrich_by_id]
+
     value_pattern = re.compile(
         r"(?<!\w)([+−-]?\d+(?:[.,]\d+)*)(?:\s*(мм|см|км|мпа|кпа|па|кн|н|кг|м|%)(?!\w))?",
         re.IGNORECASE,
@@ -307,13 +277,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     def _values(text: str):
         return {(number.replace(",", ".").replace("−", "-"), unit.casefold())
                 for number, unit in value_pattern.findall(text)}
-
-    def _get_supported_sources(claim: str, seg: Dict[str, Any]) -> List[str]:
-        sources = _field_sources(seg)
-        # A screen echo does not remove the surrounding spoken context.
-        if _is_speech_excerpt(claim, sources["speech"]):
-            return []
-        return [kind for kind in source_kinds if _supports(claim, sources[kind])]
 
     def _specific_evidence(point):
         required = _values(point["text"])
@@ -359,13 +322,13 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
                 evidence = ["speech"]
             else:
                 kind = "ocr" if src["ocr"] else "visual"
-                # Do not turn a long OCR dump into a key point; use a short first sentence/line.
-                compact_source = re.sub(r"\[Кадр\s+[^\]]+\]\s*", "", src[kind], flags=re.I)
-                compact_source = re.split(r"[\n.!?]+", compact_source, maxsplit=1)[0].strip()
-                if not compact_source or len(compact_source) > 220:
+                # Keep an entire source row. It can contain decimal points, units or versions.
+                text_value = _source_line(src[kind])
+                if not text_value or len(text_value) > 220:
                     continue
-                text_value = _compact(compact_source, 220)
-                evidence = [kind]
+                evidence = _get_supported_sources(text_value, seg)
+                if not evidence:
+                    continue
         elif "speech" not in evidence:
             # Prefer concise source-backed enrichment when a model repeats a long source dump.
             norm_source = _norm(_source_text(seg))
@@ -477,21 +440,17 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             input_ids = input_ids if isinstance(input_ids, list) else []
         except Exception:
             input_ids = []
+        literal = _report_entity_name_pattern(name)
         ids = []
         for raw_id in input_ids:
-            try: sid = int(raw_id)
-            except (TypeError, ValueError): continue
-            if sid not in source_by_id: continue
-            src_blob = _norm(_source_text(source_by_id[sid]))
-            if n.replace(" ", "") in src_blob.replace(" ", ""):
-                if sid not in ids:
-                    ids.append(sid)
+            try:
+                sid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if sid in source_by_id and literal.search(_source_text(source_by_id[sid])) and sid not in ids:
+                ids.append(sid)
         if not ids:
-            for sid in ordered_ids:
-                blob = _norm(_source_text(source_by_id[sid])).replace(" ", "")
-                match = n.replace(" ", "") in blob
-                if match:
-                    ids.append(sid)
+            ids = [sid for sid in ordered_ids if literal.search(_source_text(source_by_id[sid]))]
         # No source-backed scene reference means this entity is not supported by the supplied evidence.
         if not ids:
             continue
@@ -555,6 +514,35 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         unique.setdefault((_norm(point["text"]), frozenset(_values(point["text"]))), point)
     payload["key_points"] = list(unique.values())
     _append_ocr_observations(payload["key_points"], source_by_id, ordered_ids)
+
+    def _report_supports(claim: str) -> bool:
+        if not claim or any(_is_speech_excerpt(claim, _field_sources(seg)["speech"]) for seg in source_by_id.values()):
+            return False
+        return any(_get_supported_sources(claim, seg) for seg in source_by_id.values())
+
+    summary = payload.get("executive_summary")
+    if not isinstance(summary, str) or not _report_supports(summary):
+        payload["executive_summary"] = "\n".join(
+            f"[{point['time']}] {point['text']}" for point in payload["key_points"][:3]
+        ) or "Сводка по исходным данным не подтверждена. Сведения доступны в материалах отдельных сцен."
+
+    proposed_topics = _text_llm_normalize_list(payload.get("topics"))
+    labels = {topic.casefold(): set() for topic in proposed_topics}
+    for seg in source_by_id.values():
+        for row in _field_sources(seg)["ocr"].splitlines():
+            heading = row.strip()
+            if heading.casefold() in labels:
+                labels[heading.casefold()].add(heading)
+    topics = []
+    for topic in proposed_topics:
+        if _report_supports(topic):
+            topics.append(topic)
+        elif len(labels[topic.casefold()]) == 1:
+            heading, = labels[topic.casefold()]
+            if _report_supports(heading):
+                topics.append(heading)
+    payload["topics"] = list(dict.fromkeys(topics))
+    payload["uncertainties"] = [note for note in payload["uncertainties"] if _report_supports(note)]
     return payload
 
 def _append_ocr_observations(points, source_by_id, ordered_ids):

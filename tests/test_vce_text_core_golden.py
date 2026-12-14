@@ -380,9 +380,10 @@ class TextCoreGoldenTests(unittest.TestCase):
                 point, = result["key_points"]
                 self.assertEqual((point["text"], point["evidence"]), (independent, ["ocr"]))
 
-    def test_standard_number_remains_as_in_generic_report(self):
-        result = self._run()
-        self.assertIn("СП 1.13.130.2020", result["executive_summary"])
+    def test_standard_number_in_report_matches_source_punctuation(self):
+        report = json.dumps(self._run(), ensure_ascii=False)
+        self.assertIn("СП 1.13130.2020", report)
+        self.assertNotIn("СП 1.13.130.2020", report)
 
     def test_key_point_count_is_exactly_the_expected_number(self):
         """A count check, not just set membership: collapsing or losing points must fail."""
@@ -576,7 +577,7 @@ class TextCoreGoldenTests(unittest.TestCase):
 
     def test_finalizer_links_entities_without_rewriting_summary(self):
         segments = [{"scene_id": 1, "ocr_text": "Workspace Monitor"}]
-        payload = {"executive_summary": "Текст исходной сводки.", "topics": [],
+        payload = {"executive_summary": "Workspace Monitor", "topics": [],
                    "key_points": [], "entities": [{"name": "Workspace Monitor", "scene_ids": [99]}],
                    "scene_enrichment": []}
         result = core.postprocess_text_llm_payload(payload, segments)
