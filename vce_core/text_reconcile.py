@@ -30,6 +30,22 @@ def _text_llm_normalize_list(value: Any, item_limit: int = 24) -> List[str]:
             out.append(item.strip()[:500])
     return out
 
+
+def _statement_key(text: str) -> str:
+    return " ".join(text.split()).rstrip(".")
+
+
+def _is_speech_excerpt(text: str, speech: str) -> bool:
+    """Identify a literal part of a scene's speech, without inferring that it stands alone."""
+    excerpt = _statement_key(text).casefold()
+    if len(excerpt) > 1 and (excerpt[0], excerpt[-1]) in (("«", "»"), ("“", "”"), ('"', '"')):
+        excerpt = _statement_key(excerpt[1:-1])
+    utterance = _statement_key(speech).casefold()
+    if not excerpt or not utterance or excerpt == utterance:
+        return False
+    return re.search(rf"(?<!\w){re.escape(excerpt)}(?!\w)", utterance) is not None
+
+
 def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, Any]], original_summary: str) -> Dict[str, Any]:
     """Reconcile claims with evidence, keep support strict, and avoid duplicate key points."""
     import difflib
@@ -151,11 +167,22 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             continue
         if sid not in source_by_id or sid in enrich_by_id:
             continue
+        speech = str(source_by_id[sid].get("audio_transcript") or "")
+        description = str(item.get("improved_description") or "")
+        if _is_speech_excerpt(description, speech):
+            description = _speech_quote(speech, "В речи говорится") or transcript_note
+        points = []
+        for entry in _text_llm_normalize_list(item.get("key_points"), 8):
+            point = " ".join(entry.split())
+            if _is_speech_excerpt(point, speech):
+                point = _speech_quote(speech, "В речи говорится")
+            if point and len(point) <= 180 and point not in points:
+                points.append(point)
         enrich_by_id[sid] = {
             "scene_id": sid,
             "topic": _compact(item.get("topic", ""), 180),
-            "improved_description": _compact(item.get("improved_description", ""), 1200),
-            "key_points": [_compact(p, 180) for p in _text_llm_normalize_list(item.get("key_points"), 8) if _compact(p, 180)],
+            "improved_description": _compact(description, 1200),
+            "key_points": points,
         }
 
     def _fallback_enrichment(sid: int) -> Dict[str, Any]:
@@ -233,10 +260,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     payload["scene_enrichment"] = [enrich_by_id[sid] for sid in ordered_ids if sid in enrich_by_id]
 
     # Lexical overlap can suggest a rewrite but cannot substantiate a claim.
-    # Bind generated wording to a complete statement within a single modality.
-    def _statement_key(text: str) -> str:
-        return re.sub(r"\s+", " ", text.strip()).rstrip(".")
-
+    # Bind generated wording to exact source text within a single modality.
     def _supports(claim: str, source_text: str) -> bool:
         key = _statement_key(claim)
         if not key or not source_text:
@@ -259,6 +283,9 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
 
     def _get_supported_sources(claim: str, seg: Dict[str, Any]) -> List[str]:
         sources = _field_sources(seg)
+        # A screen echo does not remove the surrounding spoken context.
+        if _is_speech_excerpt(claim, sources["speech"]):
+            return []
         return [kind for kind in source_kinds if _supports(claim, sources[kind])]
 
     def _specific_evidence(point):
@@ -296,7 +323,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             continue
         seen_by_scene.add(claim_key)
         evidence = _get_supported_sources(text_value, seg)
-        # When rewriting an unsupported claim from speech, keep the complete quote.
+        # When a claim cannot stand on its own, keep the complete spoken quote.
         if not evidence:
             src = _field_sources(seg)
             speech = src["speech"]
@@ -510,6 +537,7 @@ def _append_ocr_observations(points, source_by_id, ordered_ids):
     existing = {(point["scene_id"], point["text"]) for point in points}
     for sid in ordered_ids:
         source = source_by_id[sid]
+        speech = str(source.get("audio_transcript") or "")
         # Secondary OCR is still visible in the raw source; these excerpts
         # come from the ordered primary OCR lines of this scene.
         primary = str(source.get("ocr_text") or "").partition("[FFmpeg/Tesseract OCR]")[0]
@@ -520,6 +548,8 @@ def _append_ocr_observations(points, source_by_id, ordered_ids):
                 continue
             fields = list(field.finditer(row))
             if not fields or not (scoped.search(row) or (len(fields) > 1 and fields[-1].end() == len(row.rstrip(".")))):
+                continue
+            if _is_speech_excerpt(row, speech):
                 continue
             added.append({
                 "scene_id": sid,

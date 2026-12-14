@@ -214,6 +214,70 @@ class TextCoreGoldenTests(unittest.TestCase):
             self.assertIn(f"«{speech.rstrip('.')}»", point["text"])
             self.assertEqual(point["evidence"], ["speech"])
 
+    def test_supported_early_statement_keeps_the_late_spoken_correction(self):
+        first = "Обнаружены нарушения требований."
+        late = "После дополнительной проверки выяснилось, что нарушений не было."
+        speech = first + " " + ("Эта запись входила в предварительный отчёт. " * 3) + late
+        quoted = f"«{first.removesuffix('.')}»"
+        examples = [(claim, ocr) for claim in (first, first.removesuffix(".")) for ocr in ("", first)]
+        examples.append((quoted, quoted))
+        for claim, ocr in examples:
+            with self.subTest(claim=claim, ocr=ocr):
+                scene = {"scene_id": 1, "start": 12, "audio_transcript": speech, "ocr_text": ocr}
+                original = copy.deepcopy(scene)
+                payload = {"executive_summary": "Синтетический отчёт.", "topics": [],
+                           "key_points": [{"scene_id": 1, "text": claim}]}
+                point, = core.postprocess_text_llm_payload(payload, [scene])["key_points"]
+                self.assertIn(f"«{speech.removesuffix('.')}»", point["text"])
+                self.assertEqual((point["time"], point["evidence"]), ("00:00:12", ["speech"]))
+                self.assertEqual(scene, original)
+
+    def test_ocr_echo_cannot_publish_a_multi_sentence_excerpt_from_speech(self):
+        excerpt = "The test initially passed. This status was logged."
+        correction = "A second test invalidated that result."
+        scene = {"scene_id": 1, "start": 12, "audio_transcript": f"{excerpt} {correction}",
+                 "ocr_text": excerpt}
+        payload = {
+            "executive_summary": "Review of the test.",
+            "topics": [],
+            "key_points": [{"scene_id": 1, "text": excerpt}],
+            "scene_enrichment": [{"scene_id": 1, "improved_description": excerpt, "key_points": [excerpt]}],
+        }
+        result = core.postprocess_text_llm_payload(payload, [scene])
+        point, = result["key_points"]
+        self.assertIn(correction.removesuffix("."), point["text"])
+        self.assertEqual(point["evidence"], ["speech"])
+        self.assertIn(correction.removesuffix("."), result["scene_enrichment"][0]["improved_description"])
+        self.assertNotIn(excerpt, result["scene_enrichment"][0]["key_points"])
+
+    def test_structured_ocr_keeps_independent_rows_without_echoing_partial_speech(self):
+        initial = "Объектов группы «опор»: 12."
+        independent = "Объектов группы «стоек»: 3."
+        speech = initial + " По уточнённому подсчёту опор оказалось 8."
+        scene = {"scene_id": 1, "start": 12, "audio_transcript": speech,
+                 "ocr_text": f"{initial}\n{independent}"}
+        payload = {"executive_summary": "Синтетический отчёт.", "topics": [],
+                   "key_points": [{"scene_id": 1, "text": initial}, {"scene_id": 1, "text": independent}]}
+        result = core.postprocess_text_llm_payload(payload, [scene])
+        by_text = {point["text"]: point["evidence"] for point in result["key_points"]}
+        self.assertEqual(len(by_text), 2)
+        self.assertEqual(by_text[independent], ["ocr"])
+        self.assertNotIn(initial, by_text)
+        quote, = [text for text, evidence in by_text.items() if evidence == ["speech"]]
+        self.assertIn(f"«{speech.removesuffix('.')}»", quote)
+
+    def test_overlength_early_statement_cannot_be_rescued_by_its_ocr_echo(self):
+        initial = "Inspection shows a fault."
+        correction = "A retest proved the system was working."
+        speech = initial + (" The initial reading was recorded before calibration." * 6) + " " + correction
+        scene = {"scene_id": 1, "start": 12, "audio_transcript": speech, "ocr_text": initial}
+        payload = {"executive_summary": "Review of findings.", "topics": [],
+                   "key_points": [{"scene_id": 1, "text": initial}]}
+        result = core.postprocess_text_llm_payload(payload, [scene])
+        self.assertEqual(result["key_points"], [])
+        self.assertEqual(scene["audio_transcript"], speech)
+        self.assertEqual(scene["ocr_text"], initial)
+
     def test_standard_number_remains_as_in_generic_report(self):
         result = self._run()
         self.assertIn("СП 1.13.130.2020", result["executive_summary"])
@@ -268,8 +332,7 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.assertEqual([p["scene_id"] for p in result["key_points"]], list(range(1, 25)))
         self.assertIn("Высота антресоли", result["key_points"][-1]["text"])
 
-    def test_two_supported_distinct_claims_in_one_scene_survive_once(self):
-
+    def test_two_supported_distinct_claims_stay_together_in_one_spoken_quote(self):
         claims = ["Отметка антресоли составляет 3120 мм.", "Усилие крепежа составляет 38 кН."]
         scene = {"scene_id": 1, "start": 0, "end": 90, "audio_transcript": " ".join(claims),
                  "ocr_text": "", "visual_description": ""}
@@ -278,11 +341,11 @@ class TextCoreGoldenTests(unittest.TestCase):
         payload = {"executive_summary": "Сводка.", "topics": [], "entities": [],
                    "scene_enrichment": [], "key_points": points}
         result = core.postprocess_text_llm_payload(payload, [scene], "")
-        self.assertEqual([p["text"] for p in result["key_points"]], claims)
-        self.assertTrue(all(p["scene_id"] == 1 for p in result["key_points"]))
+        point, = result["key_points"]
+        self.assertEqual(point["text"], f"В речи говорится: «{scene['audio_transcript'].removesuffix('.')}».")
+        self.assertEqual((point["scene_id"], point["evidence"]), (1, ["speech"]))
 
-    def test_repeated_secondary_claim_across_scenes_does_not_duplicate(self):
-
+    def test_shared_excerpt_does_not_merge_two_distinct_spoken_quotes(self):
         repeated = "Архив хранится в закрытой комнате здания."
         changed = "Отметка антресоли составляет 3120 мм."
         alternative = "Отметка антресоли составляет 3320 мм."
@@ -294,10 +357,10 @@ class TextCoreGoldenTests(unittest.TestCase):
                    "key_points": [{"scene_id": sid, "text": text, "evidence": ["speech"]}
                                   for sid, text in [(1, repeated), (1, changed), (2, repeated), (2, alternative)]]}
         result = core.postprocess_text_llm_payload(payload, scenes, "")
-        claims = [p["text"] for p in result["key_points"]]
-        self.assertEqual(claims.count(repeated), 1)
-        self.assertIn(changed, claims)
-        self.assertIn(alternative, claims)
+        self.assertEqual([p["scene_id"] for p in result["key_points"]], [1, 2])
+        for point, scene in zip(result["key_points"], scenes):
+            self.assertEqual(point["text"], f"В речи говорится: «{scene['audio_transcript'].removesuffix('.')}».")
+            self.assertEqual(point["evidence"], ["speech"])
 
     def test_opposite_signed_values_are_distinct_and_need_source(self):
 
@@ -311,7 +374,7 @@ class TextCoreGoldenTests(unittest.TestCase):
         with self.subTest("both signs occur"):
             both = run(f"{negative} {positive}", [negative, positive])
             self.assertIn(negative, both)
-            self.assertIn(positive, both)
+            self.assertIn(positive.removesuffix("."), both)
         with self.subTest("unsupported positive sign"):
             self.assertNotIn("+5 мм", run(negative, [positive]))
 
@@ -328,7 +391,7 @@ class TextCoreGoldenTests(unittest.TestCase):
                                        for value in (unsupported, other_claim)]}
                 text = " ".join(p["text"] for p in core.postprocess_text_llm_payload(data, [scene])["key_points"])
                 self.assertNotIn(unsupported, text)
-                self.assertIn(other_claim, text)
+                self.assertIn(other_claim.removesuffix("."), text)
 
     def test_near_duplicate_claims_are_never_left_identical(self):
         """Cross-scene near-duplicates must not survive as identical strings.
