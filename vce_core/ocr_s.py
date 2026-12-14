@@ -12,6 +12,7 @@ import time
 
 import numpy as np
 
+from .ocr_s_frames import identity
 from .ocr_s_text import combine
 from .ocr_s_visual import decisions, features, probabilities, SCHEMA
 
@@ -72,7 +73,7 @@ def select_video(batches, cancel):
     if model["schema"] != SCHEMA or len(model["mean"]) != 1130:
         raise ValueError("incompatible OCR-S model")
     by_scene = {}
-    rows, vectors, pos = [], [], []
+    rows, vectors, references = [], [], []
     gray, last = None, None
     diagnostics = os.environ.get("VCE_OCR_S_TIMINGS") == "1"
     with tempfile.TemporaryDirectory(prefix="vce-ocr-s-") as work:
@@ -80,11 +81,12 @@ def select_video(batches, cancel):
                               stderr=None if diagnostics else subprocess.DEVNULL, bufsize=0) as proc:
             try:
                 for scene_index, frames in batches:
-                    by_scene[scene_index] = set()
-                    for index, frame in enumerate(frames):
+                    by_scene[scene_index] = []
+                    for frame in frames:
                         _check(cancel)
-                        pts = frame.get("source_time", frame["time"])
                         image = frame["original_image"].convert("RGB")
+                        reference = identity(frame, image)
+                        pts = reference.source_time
                         number = len(rows) + 1
                         file = Path(work) / f"frame-{number:04}.png"
                         try:
@@ -95,9 +97,9 @@ def select_video(batches, cancel):
                             file.unlink(missing_ok=True)
                         vec, gray = _vector(image, gray, float(pts-last) if last is not None else None, native)
                         rows.append({"pts": float(pts), "ordinal": number,
-                                     "pixels": hashlib.sha256(image.tobytes()).hexdigest()})
+                                     "pixels": reference.pixels_sha256})
                         vectors.append(vec)
-                        pos.append((scene_index, index))
+                        references.append((scene_index, reference))
                         last = pts
             finally:
                 if proc.poll() is None:
@@ -109,9 +111,9 @@ def select_video(batches, cancel):
     if not rows:
         raise ValueError("OCR-S received no decodable frames")
     result = decisions(probabilities(vectors, model), rows, model["default_threshold"], None)
-    for (scene, index), item in zip(pos, result, strict=True):
+    for (scene, reference), item in zip(references, result, strict=True):
         if item["send_to_vlm"]:
-            by_scene[scene].add(index)
+            by_scene[scene].append(reference)
     return by_scene, {"mode": "ocr-s", "model_sha256": hashlib.sha256(raw).hexdigest(),
                       "threshold": model["default_threshold"], "candidates": len(rows),
-                      "selected": sum(map(len, by_scene.values()))}
+                      "selected": sum(map(len, by_scene.values())), "unavailable": []}

@@ -17,6 +17,7 @@ ENGINE_FILES = (
     "vce_core/text_reconcile.py",
     "vce_core/settings_location.py",
     "vce_core/ocr_s.py",
+    "vce_core/ocr_s_frames.py",
     "vce_core/ocr_s_text.py",
     "vce_core/ocr_s_visual.py",
     "vce_core/ocr_s_model.json",
