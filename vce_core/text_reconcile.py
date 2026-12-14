@@ -35,22 +35,18 @@ def _statement_key(text: str) -> str:
     return " ".join(text.split()).rstrip(".")
 
 
-_CONTEXT_GLYPHS = str.maketrans({
-    "«": '"', "»": '"', "„": '"', "“": '"', "”": '"',
-    "‘": "'", "’": "'", "–": "—", "―": "—", "。": ".", "！": "!",
-})
-_CONTEXT_DASH = re.compile(r"(?<=[^\W\d_])(?: *— *| +- +)(?=[^\W\d_])")
-_CONTEXT_STOP = re.compile(r"(?<=[^\W\d_]) *!+(?= |$)")
-
-
 def _speech_context_key(text: str) -> str:
     # Normalize typography only to detect omitted context. Evidence and displayed text stay exact.
-    value = _statement_key(text).casefold().translate(_CONTEXT_GLYPHS)
+    glyphs = str.maketrans({
+        "«": '"', "»": '"', "„": '"', "“": '"', "”": '"',
+        "‘": "'", "’": "'", "–": "—", "―": "—", "。": ".", "！": "!",
+    })
+    value = _statement_key(text).casefold().translate(glyphs)
     if len(value) > 1 and value[0] == value[-1] == '"':
         value = _statement_key(value[1:-1])
-    value = _CONTEXT_DASH.sub(" — ", value)
+    value = re.sub(r"(?<=[^\W\d_])(?: *— *| +- +)(?=[^\W\d_])", " — ", value)
     # An exclamation after a number can be part of a mathematical expression.
-    return _CONTEXT_STOP.sub(".", value).rstrip(" .")
+    return re.sub(r"(?<=[^\W\d_]) *!+(?= |$)", ".", value).rstrip(" .")
 
 
 def _is_speech_excerpt(text: str, speech: str) -> bool:
