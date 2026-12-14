@@ -490,6 +490,7 @@ def main() -> int:
                     help="Observer that accepts --inference-backend and --profile. Defaults to the A/B observer.")
     ap.add_argument("--api-url", default="http://127.0.0.1:7555")
     ap.add_argument("--out-root", default=str(DEFAULT_OUTPUT))
+    ap.add_argument("--server-log", help="Forward an explicitly selected server log to the observer.")
     ap.add_argument("--interval", type=float, default=2.0)
     ap.add_argument("--inference-backend", choices=("mlx_metal", "llama_cpp_metal"), required=True)
     ap.add_argument("--observer-profile", choices=("current", "nsrspec"), default="current")
@@ -523,6 +524,7 @@ def main() -> int:
               "api_url": args.api_url, "inference_backend": args.inference_backend,
               "runtime_profile": "baseline_mps_sequential" if args.observer_profile == "nsrspec" else None,
               "observer_profile": args.observer_profile,
+              "server_log_requested": args.server_log,
               "interval_seconds": args.interval, "powermetrics_requested": args.powermetrics,
               "sample_stacks": args.sample_stacks, "vmmap": args.vmmap,
               "note": "The observer restores only the settings it changes and reports ambiguous custody without a retry."}
@@ -532,6 +534,8 @@ def main() -> int:
            "--api-url", args.api_url, "--out-root", str(out / "observed_runs"),
            "--interval", str(max(0.5, args.interval)),
            "--inference-backend", args.inference_backend, "--profile", args.observer_profile]
+    if args.server_log:
+        cmd.extend(("--server-log", args.server_log))
     pow_cmd, pow_mode = powermetrics_command() if args.powermetrics else (None, "disabled")
     append_jsonl(power_path, {"at": now(), "status": pow_mode, "command": pow_cmd})
     print("VCE Runtime Watchdog v2")

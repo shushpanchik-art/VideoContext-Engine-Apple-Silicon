@@ -337,6 +337,49 @@ class TextCoreGoldenTests(unittest.TestCase):
                 point, = result["key_points"]
                 self.assertEqual((point["text"], point["evidence"]), (other, ["ocr"]))
 
+    def test_editorial_stop_variants_keep_the_rest_of_the_utterance(self):
+        first = "Prototype is approved"
+        speech = f"{first}. That was provisional; the board rejected it."
+        for excerpt in (first + "…", first + "...", first + "．．．", first + "｡", f"«{first}…»"):
+            with self.subTest(excerpt=excerpt):
+                scene = {"scene_id": 1, "start": 12, "audio_transcript": speech, "ocr_text": excerpt}
+                payload = {
+                    "executive_summary": "Synthetic report.", "topics": [],
+                    "key_points": [{"scene_id": 1, "text": excerpt}],
+                    "scene_enrichment": [{"scene_id": 1, "improved_description": excerpt, "key_points": [excerpt]}],
+                }
+                result = core.postprocess_text_llm_payload(payload, [scene])
+                point, = result["key_points"]
+                quoted = f"«{speech.removesuffix('.')}»"
+                self.assertIn(quoted, point["text"])
+                self.assertEqual(point["evidence"], ["speech"])
+                self.assertIn(quoted, result["scene_enrichment"][0]["improved_description"])
+                self.assertNotIn(excerpt, result["scene_enrichment"][0]["key_points"])
+                self.assertEqual(scene["audio_transcript"], speech)
+                self.assertEqual(scene["ocr_text"], excerpt)
+
+    def test_context_matching_respects_question_and_numeric_boundaries(self):
+        cases = (
+            ("Prototype is approved?", "Prototype is approved."),
+            ("Prototype is approved？", "Prototype is approved."),
+            ("Prototype is approved?!", "Prototype is approved."),
+            ("Prototype is approved…?", "Prototype is approved."),
+            ("Смещение: −5 мм.", "5 мм."),
+            ("Смещение: − 5 мм.", "5 мм."),
+            ("Температура: +5,2.", "Температура: +5."),
+            ("Результат: 5!.", "Результат: 5."),
+            ("Результат: 5 !.", "Результат: 5."),
+        )
+        for spoken, independent in cases:
+            with self.subTest(spoken=spoken, independent=independent):
+                scene = {"scene_id": 1, "start": 12, "ocr_text": independent,
+                         "audio_transcript": spoken + " The remarks apply to an earlier test."}
+                payload = {"executive_summary": "Synthetic report.", "topics": [],
+                           "key_points": [{"scene_id": 1, "text": independent}]}
+                result = core.postprocess_text_llm_payload(payload, [scene])
+                point, = result["key_points"]
+                self.assertEqual((point["text"], point["evidence"]), (independent, ["ocr"]))
+
     def test_standard_number_remains_as_in_generic_report(self):
         result = self._run()
         self.assertIn("СП 1.13.130.2020", result["executive_summary"])

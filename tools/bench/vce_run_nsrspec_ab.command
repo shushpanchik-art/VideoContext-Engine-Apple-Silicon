@@ -12,10 +12,11 @@ APP="${VCE_APP:-/Applications/VideoContext Engine.app}"
 API="${VCE_API_URL:-http://127.0.0.1:7555}"
 OUT_PARENT="${VCE_OUT_PARENT:-$HOME/Downloads/VCE_forensic_runs_NSRSPEC_AB}"
 DIAGNOSTIC_LLAMA_CPP="${VCE_DIAGNOSTIC_LLAMA_CPP:-0}"
+SERVER_LOG=""
 
 fail() { printf '\nОШИБКА: %s\n' "$*" >&2; exit 2; }
 note() { printf '\n[VCE NSRSPEC A/B] %s\n' "$*"; }
-usage() { echo "Usage: $0 [--root PATH] [--video PATH] [--app PATH] [--api URL] [--settings PATH] [--out-parent PATH] [--diagnostic-llama-cpp]"; }
+usage() { echo "Usage: $0 [--root PATH] [--video PATH] [--app PATH] [--api URL] [--settings PATH] [--out-parent PATH] [--server-log PATH] [--diagnostic-llama-cpp]"; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root) [[ $# -ge 2 ]] || fail "--root требует путь"; ROOT="$2"; shift 2 ;;
@@ -24,6 +25,7 @@ while [[ $# -gt 0 ]]; do
     --api) [[ $# -ge 2 ]] || fail "--api требует URL"; API="$2"; shift 2 ;;
     --settings) [[ $# -ge 2 ]] || fail "--settings требует путь"; SETTINGS_OVERRIDE="$2"; shift 2 ;;
     --out-parent) [[ $# -ge 2 ]] || fail "--out-parent требует путь"; OUT_PARENT="$2"; shift 2 ;;
+    --server-log) [[ $# -ge 2 ]] || fail "--server-log требует путь"; SERVER_LOG="$2"; shift 2 ;;
     --diagnostic-llama-cpp) DIAGNOSTIC_LLAMA_CPP=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) fail "Неизвестный аргумент: $1" ;;
@@ -514,7 +516,11 @@ run_backend() {
   pass_dir="$2"
   mkdir -p "$pass_dir"
   note "Стартую $backend с воспроизводимым NSR профилем; активная настройка OCR cache сохраняется и записывается observer."
-  "$PY" "$WATCHDOG" --video "$VIDEO" --settings "$SETTINGS" --runner "$OBSERVER" --api-url "$API" --out-root "$pass_dir" --interval 1.0 --inference-backend "$backend" --observer-profile nsrspec --powermetrics --vmmap --sample-stacks
+  set -- "$PY" "$WATCHDOG" --video "$VIDEO" --settings "$SETTINGS" --runner "$OBSERVER" --api-url "$API" --out-root "$pass_dir" --interval 1.0 --inference-backend "$backend" --observer-profile nsrspec --powermetrics --vmmap --sample-stacks
+  if [[ -n "$SERVER_LOG" ]]; then
+    set -- "$@" --server-log "$SERVER_LOG"
+  fi
+  "$@"
 }
 
 first_pass_ended() {

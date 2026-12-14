@@ -29,6 +29,7 @@ def load_script(relative_path):
 
 unattended = load_script("scripts/vce_unattended_benchmark.py")
 full = load_script("scripts/vce_full_profile_benchmark.py")
+legacy_observer = load_script("scripts/vce_observed_run.py")
 observer = load_script("tools/bench/vce_observed_llama_cpp_run.py")
 installer = load_script("tools/bench/install_vce_mtmd_loader_fix.py")
 smoke = load_script("tools/bench/vce_llama_json_smoke_test.py")
@@ -162,6 +163,37 @@ class FullBenchmarkTests(unittest.TestCase):
                 fixture = analysis_fixture()
                 patch_payload(fixture)
                 self.assertIn(expected, full.required_stage_problem(fixture, fields))
+
+
+class ObserverLogSelectionTests(unittest.TestCase):
+    def test_observers_ignore_existing_historical_logs_when_no_log_is_requested(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stale = root / "previous log.txt"
+            stale.write_text("previous run\n")
+            for reader in (legacy_observer, observer):
+                with self.subTest(reader=reader.__name__), patch.object(reader, "LOG_CANDIDATES", [stale], create=True):
+                    self.assertIsNone(reader.find_log(None))
+                    self.assertIsNone(reader.find_log(str(root / "missing log.txt")))
+
+    def test_observers_keep_the_explicit_optional_log_and_only_read_appended_lines(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            current = root / "explicit log.txt"
+            current.write_text("before observation\n")
+            offset = current.stat().st_size
+            with current.open("a") as stream:
+                stream.write("during observation\n")
+            for reader in (legacy_observer, observer):
+                with self.subTest(reader=reader.__name__):
+                    target = root / f"{reader.__name__}.jsonl"
+                    self.assertEqual(reader.drain_server_log(None, 0, target), 0)
+                    self.assertFalse(target.exists())
+                    source = reader.find_log(str(current))
+                    self.assertEqual(source, current)
+                    self.assertEqual(reader.drain_server_log(source, offset, target), current.stat().st_size)
+                    self.assertEqual([json.loads(line)["line"] for line in target.read_text().splitlines()],
+                                     ["during observation"])
 
 
 class BackendSettingsTests(unittest.TestCase):

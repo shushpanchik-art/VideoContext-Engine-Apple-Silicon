@@ -30,6 +30,8 @@ python scripts/vce_observed_run.py \
 
 The observer checks the local API/settings before sending the video, polls job progress, records timing and process samples, and saves the complete response and transcript under a local output folder. It does not upload the input or response to GitHub and does not write to the settings file.
 
+Pass `--server-log` with the current server log path to capture new lines during the run. API response, progress and process metrics are captured with or without a log path. The runtime watchdog and the NSR A/B launcher both forward the optional flag to their observer.
+
 ## Runtime watchdog
 
 ```bash

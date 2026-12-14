@@ -1,6 +1,7 @@
 """Model-free, source-grounded post-processing for the generic analysis report."""
 
 import re
+import unicodedata
 from typing import Any, Dict, List
 
 
@@ -37,16 +38,26 @@ def _statement_key(text: str) -> str:
 
 def _speech_context_key(text: str) -> str:
     # Normalize typography only to detect omitted context. Evidence and displayed text stay exact.
+    value = " ".join(text.split()).casefold()
     glyphs = str.maketrans({
         "«": '"', "»": '"', "„": '"', "“": '"', "”": '"',
-        "‘": "'", "’": "'", "–": "—", "―": "—", "。": ".", "！": "!",
+        "‘": "'", "’": "'", "–": "—", "―": "—",
     })
-    value = _statement_key(text).casefold().translate(glyphs)
-    if len(value) > 1 and value[0] == value[-1] == '"':
-        value = _statement_key(value[1:-1])
+    for mark in set(value):
+        if not mark.isascii() and unicodedata.category(mark) == "Po":
+            # Fold punctuation forms only, leaving digits, signs and lexical text intact.
+            equivalent = unicodedata.normalize("NFKC", mark).replace("。", ".")
+            if equivalent and all(char in ".!?" for char in equivalent):
+                glyphs[ord(mark)] = equivalent
+    value = value.translate(glyphs)
     value = re.sub(r"(?<=[^\W\d_])(?: *— *| +- +)(?=[^\W\d_])", " — ", value)
-    # An exclamation after a number can be part of a mathematical expression.
-    return re.sub(r"(?<=[^\W\d_]) *!+(?= |$)", ".", value).rstrip(" .")
+    # Question marks stay question marks. A run after a digit can be a numeric expression.
+    value = re.sub(r"""(?<=[^\W\d_]|["')\]]) *[.!]+(?=["')\]]?(?: |$))""", ".", value)
+    final_stop = re.compile(r"""(?<=[\w"')\]])\.$""")
+    value = final_stop.sub("", value)
+    if len(value) > 1 and value[0] == value[-1] == '"':
+        return final_stop.sub("", value[1:-1].strip())
+    return value
 
 
 def _is_speech_excerpt(text: str, speech: str) -> bool:
@@ -55,7 +66,11 @@ def _is_speech_excerpt(text: str, speech: str) -> bool:
     utterance = _speech_context_key(speech)
     if not excerpt or not utterance or excerpt == utterance:
         return False
-    return re.search(rf"(?<!\w){re.escape(excerpt)}(?!\w)", utterance) is not None
+    left = r"(?<![\w+−±—-])(?<![+−±—-] )" if excerpt[0].isdigit() else r"(?<!\w)"
+    right = r"""(?!\w|[.!"')\] ]*[?؟])"""
+    if excerpt[-1].isdigit():
+        right += r"(?![.,:/]\d| ?!)"
+    return re.search(left + re.escape(excerpt) + right, utterance) is not None
 
 
 def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, Any]], original_summary: str) -> Dict[str, Any]:

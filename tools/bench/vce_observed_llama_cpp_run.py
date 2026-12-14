@@ -39,12 +39,6 @@ DEFAULT_SETTINGS = EMBEDDED_SETTINGS if EMBEDDED_SETTINGS.is_file() else ROOT / 
 REQUEST_TIMEOUT = 6 * 60 * 60
 READ_ONLY_SETTINGS = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "recognition_language_options",
                       "qwen35_text_stage_note"}
-LOG_CANDIDATES = [
-    Path("/tmp/vce-live-mlx-audio-test.log"),
-    Path("/tmp/vce-live-mlx-test.log"),
-    Path("/tmp/vce-live-mlx-integration.log"),
-    Path.home() / "Library/Logs/VideoContext Engine/server.log",
-]
 FORM_EXCLUDE = {"video_file", "local_video_token", "video_url", "job_id"}
 # The analyze endpoint's Form max_length limits can be shorter than saved prompts.
 # The local compare runner omits unchanged prompt fields and lets VCE use its persisted prompts.
@@ -469,8 +463,7 @@ def find_log(explicit: str | None) -> Path | None:
     if explicit:
         path = Path(explicit).expanduser()
         return path if path.is_file() else None
-    candidates = [p for p in LOG_CANDIDATES if p.is_file()]
-    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+    return None
 
 
 def drain_server_log(log_path: Path | None, offset: int, event_path: Path) -> int:
@@ -678,7 +671,7 @@ def main() -> int:
     parser.add_argument("--restore-report", default=None, help="Куда записать отчёт офлайн-восстановления.")
     parser.add_argument("--api-url", default=DEFAULT_API)
     parser.add_argument("--out-root", default=str(Path.home() / "Downloads" / "VCE_observed_runs"))
-    parser.add_argument("--server-log", default=None, help="Явный путь к логу сервера; по умолчанию ищется известный лог.")
+    parser.add_argument("--server-log", help="Путь к журналу этого прогона. Без параметра журнал не читается.")
     parser.add_argument("--interval", type=float, default=2.0, help="Интервал опроса прогресса/ресурсов в секундах.")
     parser.add_argument("--profile", choices=("current", "nsrspec"), default="current", help="current сохраняет действующие настройки; nsrspec применяет воспроизводимый пресет.")
     parser.add_argument(
