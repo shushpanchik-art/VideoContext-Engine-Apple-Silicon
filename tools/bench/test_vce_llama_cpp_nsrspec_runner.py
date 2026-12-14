@@ -166,45 +166,19 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         self.assertIn('payload["executive_summary"] = summary.strip()[:16000]', self.runtime)
         self.assertNotIn('summary.strip()[:8000]', self.runtime)
 
-    def test_domain_profile_unknown_value_falls_back_to_generic_once(self):
-        node = next(
-            item for item in ast.parse(self.runtime).body
-            if isinstance(item, ast.FunctionDef) and item.name == "_vce_domain_profile_instructions"
-        )
-        namespace = {"setting": lambda *_args: "generic"}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "VideoContextEngine_v3.19.py", "exec"), namespace)
-        get_instructions = namespace["_vce_domain_profile_instructions"]
-        self.assertEqual(get_instructions(), "")
-        namespace["setting"] = lambda *_args: "not-a-profile"
-        import contextlib
-        import io
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            self.assertEqual(get_instructions(), "")
-        self.assertIn("using generic instructions", output.getvalue())
-        tree = ast.parse(self.runtime)
-        calls = [
-            call for call in ast.walk(tree)
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-            and call.func.id == "_vce_domain_profile_instructions"
-        ]
-        self.assertEqual(len(calls), 1)
-        self.assertIn('domain_instructions = _vce_domain_profile_instructions()', self.runtime)
-        self.assertIn('+ "\\n\\n"', self.runtime)
-        self.assertNotIn('otherwise in French', self.runtime)
-        self.assertNotIn('otherwise French', self.runtime)
+    def test_current_analysis_does_not_load_a_domain_profile(self):
+        for source in (self.runtime, self.core):
+            self.assertNotIn("domain_profile", source)
+            self.assertNotIn("nsrspec", source.casefold())
+        for backend in ("mlx_metal", "llama_cpp_metal"):
+            settings = _OBSERVER.build_backend_settings(backend, "nsrspec")
+            self.assertEqual(settings["inference_backend"], backend)
+            self.assertNotIn("domain_profile", settings)
 
     def test_llama_cpp_prompt_path_has_no_chat_template_stub(self):
         self.assertNotIn('def apply_chat_template(_processor, _config, prompt, **_kwargs):', self.runtime)
         self.assertIn('if inference_backend == VCE_INFERENCE_BACKEND_LLAMA_CPP:\n            # llama.cpp wraps this prompt as a user message', self.runtime)
         self.assertIn('formatted_prompt = instruction', self.runtime)
-
-    def test_observer_uses_explicit_nsrspec_profile(self):
-        self.assertIn('"domain_profile": "nsrspec"', self.observer)
-
-    def test_nsrspec_evidence_rewrites_are_profile_gated(self):
-        self.assertIn('if str(setting("domain_profile", "generic") or "generic").strip().lower() != "nsrspec":', self.core)
-        self.assertIn('_report_is_nsrspec = str(setting("domain_profile", "generic")', self.core)
 
     def test_generic_technical_cues_do_not_name_nsrspec_products(self):
         line = next(x for x in self.core.splitlines() if "technical_cues = re.compile" in x)
@@ -212,48 +186,15 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         self.assertNotIn("nanocad", line.lower())
         self.assertNotIn("пандус", line.lower())
 
-    def test_generic_entity_scene_matching_is_not_profile_gated(self):
-        compact_core = re.sub(r"\s+", " ", self.core)
-        self.assertIn(
-            'if n.replace(" ", "") in src_blob.replace(" ", "") or ( nsrspec_profile and has_buildchat_conflict',
-            compact_core,
-        )
-        self.assertIn('elif nsrspec_profile and (compact_name == "кси" or', compact_core)
-
     def test_observer_checks_only_required_backend_settings(self):
         self.assertIn("required_experiment_mismatches", self.observer)
         self.assertIn("for key, value in backend_settings.items()", self.observer)
         self.assertNotIn("if differences:", self.observer)
 
-    def test_nsrspec_profile_is_explicit_and_generic_is_default(self):
-        self.assertIn('setting("domain_profile", "generic")', self.runtime)
-        self.assertIn('from domain_profiles.nsrspec import PROMPT_INSTRUCTIONS', self.runtime)
-        self.assertIn('"domain_profile": "nsrspec"', self.observer)
-
-    def test_reconciliation_selects_domain_profile_before_nested_helpers(self):
-        node = next(
-            item for item in ast.parse(self.core).body
-            if isinstance(item, ast.FunctionDef) and item.name == "reconcile_text_llm_result"
-        )
-        profile_assignments = [
-            item for item in node.body
-            if isinstance(item, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "nsrspec_profile" for target in item.targets)
-        ]
-        self.assertEqual(len(profile_assignments), 1)
-        profile_line = profile_assignments[0].lineno
-        nested_helper_lines = [
-            item.lineno for item in node.body
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-        ]
-        self.assertTrue(nested_helper_lines)
-        self.assertLess(profile_line, min(nested_helper_lines))
-
-    def test_ab_settings_snapshot_restores_domain_profile(self):
-        self.assertIn('"vlm_model", "text_llm_model", "domain_profile",', self.launcher)
+    def test_ab_settings_snapshot_restores_backend_settings(self):
+        self.assertIn('"vlm_model", "text_llm_model",', self.launcher)
         self.assertIn('Path(snapshot).write_text(json.dumps(settings', self.launcher)
         self.assertIn('payload = {key: value for key, value in original.items() if key in current_before', self.launcher)
-        self.assertIn('"domain_profile": "generic"', self.runtime)
         self.assertIn('--restore-settings-offline --settings "$SETTINGS" --restore-from "$ORIGINAL_API_SETTINGS"', self.launcher)
         self.assertIn('if [[ "$API_READY" != "1" ]]; then', self.launcher)
         self.assertIn('API-восстановление не удалось; перехожу к резервному восстановлению локального JSON.', self.launcher)

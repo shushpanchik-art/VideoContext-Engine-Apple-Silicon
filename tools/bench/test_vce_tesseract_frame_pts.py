@@ -50,6 +50,7 @@ class TesseractTimingContractTest(unittest.TestCase):
             "source_time_base": "1/1000", "source_frame_index": 1, "text": "not exposed",
         }
         env.update(enable_ffmpeg_ocr=True, ffmpeg_ocr_available=True, ffmpeg_ocr_interval=1,
+                   recognition_languages=["en"],
                    ffmpeg_ocr_workers=2, ffmpeg_ocr_records=[clock_metadata], ffmpeg_scene_records=[],
                    ffmpeg_ocr_infer_time=.4, ffmpeg_ocr_reason="unverified scene clock")
         analysis = next(node for node in ast.parse(ENGINE.read_text()).body
@@ -68,23 +69,15 @@ class TesseractTimingContractTest(unittest.TestCase):
         }])
 
 
-    def test_native_ocr_route_has_no_new_probe_or_scene_gate(self):
-        calls = []
-        def run(args, **kwargs):
-            calls.append(args)
-            vf = args[args.index("-vf") + 1]
-            path = Path(vf.split("metadata=mode=print:file=", 1)[1].strip("'"))
-            path.write_text("frame:0 pts:0 pts_time:0.0\nlavfi.ocr.text=Native test\n")
-            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        env = engine_functions(run, backend="ffmpeg-filter")
+    def test_unverified_native_backend_does_not_fall_back_to_unselected_languages(self):
+        def fail(*args, **kwargs):
+            self.fail("OCR must not dispatch without the selected language data")
+
+        env = engine_functions(fail, backend="ffmpeg-filter")
         env["_vce_which_binary"] = {"ffmpeg": "/fake/ffmpeg"}.get
         records, reason = env["_vce_run_ffmpeg_ocr"]("/synthetic-source.mkv", 1, 1)
-        self.assertEqual(reason, "")
-        self.assertEqual(calls[0][0], "/fake/ffmpeg")
-        self.assertNotIn("-stats_mux_pre", calls[0])
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(env["_vce_verified_ffmpeg_scene_records"](records, None, [], True), (records, ""))
-        self.assertEqual(records, [{"time": 0.0, "text": "Native test", "confidence": None}])
+        self.assertEqual(records, [])
+        self.assertIn("Tesseract", reason)
 
     def test_missing_ffprobe_warns_and_does_not_run_unverified_ocr(self):
         def no_process(*args, **kwargs):
@@ -212,14 +205,14 @@ class TesseractFramePtsTest(unittest.TestCase):
             self.assertEqual(row["text"], originals[row["source_pts"]])
         return records, env
 
-    def test_cfr_accepts_verified_clock_but_leaves_uncovered_last_frame_unassigned(self):
+    def test_cfr_accepts_verified_clock_and_includes_last_frame(self):
         records, env = self.assert_mapping("cfr", [400, 1400, 2400], [0.4, 1.4, 2.4])
         clock, scenes = self.witness_public_clock("cfr", env, 5.0)
         self.assertTrue(clock["aligned"])
-        self.assertEqual(scenes, [{"start": 0.0, "end": 2.0}])
+        self.assertEqual(scenes, [{"start": 0.0, "end": 3.0}])
         allowed, warning = env["_vce_verified_ffmpeg_scene_records"](records, clock, scenes, False)
-        self.assertEqual(allowed, records[:2])
-        self.assertIn("1 кадр(ов) без", warning)
+        self.assertEqual(allowed, records)
+        self.assertEqual(warning, "")
 
     def test_vfr_and_shifted_vfr_keep_precise_records_but_refuse_nominal_scenes(self):
         for name, pts in (("vfr", [0, 900, 2400]), ("shifted", [4000, 4900, 6400]),

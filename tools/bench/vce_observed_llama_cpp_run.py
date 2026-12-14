@@ -57,7 +57,6 @@ COMMON_BACKEND_SETTINGS = {
     "enable_apple_ocr": True,
     "enable_stage_timing": True,
     "text_llm_enabled": True,
-    "domain_profile": "nsrspec",
     "llama_cpp_vlm_context": 8192,
 }
 LLAMA_CPP_MODEL_SETTINGS = {
