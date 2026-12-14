@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -34,7 +35,8 @@ def _check(cancel):
         raise InterruptedError("OCR-S cancelled")
 
 
-def _read_json(stream, cancel):
+def _read_json(stream, cancel, *, timing_frame=None):
+    read_started = time.perf_counter_ns() if timing_frame is not None else 0
     limit = time.monotonic() + 90
     data = bytearray()
     while b"\n" not in data:
@@ -51,7 +53,13 @@ def _read_json(stream, cancel):
             raise ValueError("Apple Vision result exceeds maximum size")
     if data.count(b"\n") != 1 or not data.endswith(b"\n"):
         raise ValueError("Apple Vision response framing")
+    parse_started = time.perf_counter_ns() if timing_frame is not None else 0
     row = json.loads(data)
+    if timing_frame is not None:
+        stages = {"pipe_read": parse_started - read_started,
+                  "json_parse": time.perf_counter_ns() - parse_started}
+        record = {"ocr_s_reader_timing": {"frame": timing_frame, "stage_ns": stages}}
+        print(json.dumps(record, separators=(",", ":")), file=sys.stderr, flush=True)
     if "error" in row:
         raise ValueError("Apple Vision failed to extract features")
     return row
@@ -66,9 +74,10 @@ def select_video(batches, cancel):
     by_scene = {}
     rows, vectors, pos = [], [], []
     gray, last = None, None
+    diagnostics = os.environ.get("VCE_OCR_S_TIMINGS") == "1"
     with tempfile.TemporaryDirectory(prefix="vce-ocr-s-") as work:
         with subprocess.Popen([str(NATIVE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, bufsize=0) as proc:
+                              stderr=None if diagnostics else subprocess.DEVNULL, bufsize=0) as proc:
             try:
                 for scene_index, frames in batches:
                     by_scene[scene_index] = set()
@@ -81,7 +90,7 @@ def select_video(batches, cancel):
                         try:
                             image.save(file)
                             proc.stdin.write((json.dumps(str(file)) + "\n").encode())
-                            native = _read_json(proc.stdout, cancel)
+                            native = _read_json(proc.stdout, cancel, timing_frame=number if diagnostics else None)
                         finally:
                             file.unlink(missing_ok=True)
                         vec, gray = _vector(image, gray, float(pts-last) if last is not None else None, native)
