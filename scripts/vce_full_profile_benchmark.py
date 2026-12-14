@@ -18,6 +18,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -29,7 +30,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vce_core.benchmark_contract import FAILED_STATUSES, analysis_response_problem, required_stage_problem
@@ -42,12 +43,6 @@ PARALLEL_PROFILE = "mlx_parallel"
 REQUEST_TIMEOUT_SECONDS = 6 * 60 * 60
 DEFAULT_API = "http://127.0.0.1:7555"
 DEFAULT_OUTPUT = Path.home() / "Downloads" / "VCE_Full_Profile_Benchmark"
-LOG_CANDIDATES = [
-    Path.home() / "Library/Logs/VideoContext Engine/server.log",
-    Path("/tmp/vce-live-mlx-audio-test.log"),
-    Path("/tmp/vce-live-mlx-test.log"),
-    Path("/tmp/vce-live-mlx-integration.log"),
-]
 FORM_EXCLUDE = {"video_file", "local_video_token", "video_url", "job_id"}
 PROMPT_FIELDS = {"visual_user_prompt", "summary_user_prompt"}
 DYNAMIC_SETTINGS = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "qwen35_text_stage_note"}
@@ -165,11 +160,41 @@ def get_memory_bytes() -> int | None:
     return None
 
 
-def pick_log(explicit: str | None) -> Path | None:
-    if explicit:
-        candidate = Path(explicit).expanduser()
-        return candidate if candidate.is_file() else None
-    return next((p for p in LOG_CANDIDATES if p.is_file()), None)
+class ServerLog(NamedTuple):
+    path: Path
+    pid: int
+    device: int
+    inode: int
+
+    def checked_size(self, metadata: os.stat_result) -> int:
+        if not stat.S_ISREG(metadata.st_mode) or (metadata.st_dev, metadata.st_ino) != (self.device, self.inode):
+            raise RuntimeError("Файл журнала VCE был заменён.")
+        return metadata.st_size
+
+
+def pick_log(explicit: str | None, api_url: str = DEFAULT_API) -> ServerLog | None:
+    if not explicit:
+        return None
+    try:
+        path = Path(explicit).expanduser().resolve(strict=True)
+        before = path.stat()
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось открыть --server-log: {exc}") from exc
+    if not stat.S_ISREG(before.st_mode):
+        raise RuntimeError("--server-log должен указывать на обычный файл.")
+
+    target = urllib.parse.urlsplit(api_url)
+    if target.scheme not in {"http", "https"} or target.hostname not in {"127.0.0.1", "::1", "localhost"}:
+        raise RuntimeError("--server-log требует локальный адрес VCE.")
+    port = target.port or (443 if target.scheme == "https" else 80)
+    status, identity, _ = http_json(api_url.rstrip("/") + "/api/v1/local-instance-identity", timeout=4)
+    pid = identity.get("pid") if isinstance(identity, dict) else None
+    if status != 200 or type(pid) is not int or pid <= 0 or get_listener_pids(port) != [pid]:
+        raise RuntimeError("Не удалось сопоставить --server-log с PID текущего VCE.")
+    rc, out, _ = run_command(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-Ffa", "--", str(path)], timeout=4)
+    if rc != 0 or not {"aw", "au"}.intersection(out.splitlines()) or not os.path.samestat(before, path.stat()):
+        raise RuntimeError("--server-log не подтверждён как открытый на запись текущим VCE.")
+    return ServerLog(path, pid, before.st_dev, before.st_ino)
 
 
 def ffprobe_duration(video: Path) -> float | None:
@@ -361,14 +386,15 @@ def parse_gpu_sample(output: str) -> dict[str, float]:
     return result
 
 
-def drain_server_log(path: Path | None, offset: int, target: Path) -> tuple[int, str]:
-    if not path or not path.is_file():
-        return offset, ""
+def drain_server_log(log: ServerLog | None, offset: int, target: Path, pids: list[int]) -> tuple[int, str | None]:
+    if log is None:
+        return offset, None
+    if pids != [log.pid]:
+        return offset, "PID слушателя VCE изменился."
     try:
-        size = path.stat().st_size
-        if size < offset:
-            offset = 0  # log was rotated/truncated
-        with path.open("rb") as handle:
+        with log.path.open("rb") as handle:
+            if log.checked_size(os.fstat(handle.fileno())) < offset:
+                return offset, "Журнал VCE был усечён."
             handle.seek(offset)
             raw = handle.read()
             next_offset = handle.tell()
@@ -376,9 +402,9 @@ def drain_server_log(path: Path | None, offset: int, target: Path) -> tuple[int,
         if text:
             with target.open("a", encoding="utf-8") as output:
                 output.write(text)
-        return next_offset, text
-    except Exception as exc:
-        return offset, f"[log read error] {exc}\n"
+        return next_offset, None
+    except (OSError, RuntimeError) as exc:
+        return offset, str(exc)
 
 
 def build_multipart(fields: dict[str, Any], video: Path, boundary: str, job_id: str) -> tuple[bytes, bytes, int]:
@@ -576,7 +602,7 @@ def summarize_process_samples(path: Path) -> dict[str, Any]:
 
 def run_one(
     key: str, label: str, overrides: dict[str, Any], base_fields: dict[str, Any], properties: dict[str, Any],
-    api_url: str, video: Path, run_root: Path, log_path: Path | None, port: int, poll_seconds: float,
+    api_url: str, video: Path, run_root: Path, log_path: ServerLog | None, port: int, poll_seconds: float,
     pow_cmd: list[str] | None, pow_mode: str, progress_template: str, index: int, total: int,
 ) -> dict[str, Any]:
     run_dir = run_root / f"{index:02d}_{key}"
@@ -588,9 +614,11 @@ def run_one(
         fields["job_id"] = job_id
     boundary = "----VCEBench" + uuid.uuid4().hex
     state: dict[str, Any] = {"done": False, "http_status": None, "body": b"", "transport_error": None, "uploaded_bytes": 0}
+    if log_path and get_listener_pids(port) != [log_path.pid]:
+        raise RuntimeError("PID слушателя VCE изменился до запроса.")
+    log_offset = log_path.checked_size(log_path.path.stat()) if log_path else 0
     started = time.monotonic()
     started_at = now_iso()
-    log_offset = log_path.stat().st_size if log_path and log_path.exists() else 0
     progress_path = run_dir / "progress_trace.jsonl"
     process_path = run_dir / "process_samples.jsonl"
     power_path = run_dir / "powermetrics_gpu_power.jsonl"
@@ -600,7 +628,8 @@ def run_one(
     json_write(run_dir / "run_metadata.json", {
         "started_at": started_at, "profile": key, "label": label, "job_id": job_id,
         "video_path_local": str(video), "video_filename": video.name, "video_size_bytes": video.stat().st_size,
-        "video_sha256": sha256_file(video), "api_url": api_url, "server_log": str(log_path) if log_path else None,
+        "video_sha256": sha256_file(video), "api_url": api_url, "server_log": str(log_path.path) if log_path else None,
+        "server_log_pid": log_path.pid if log_path else None,
         "server_log_offset_start": log_offset, "monitor_interval_seconds": poll_seconds,
         "powermetrics_mode": pow_mode, "storage": "local_only",
         "note": "Contains private video-derived output and hardware telemetry; do not commit/upload this folder.",
@@ -617,6 +646,7 @@ def run_one(
     last_memory = 0.0
     last_power = 0.0
     last_log_offset = log_offset
+    log_issue = None
     last_progress_signature = None
     last_progress: Any = None
     progress_poll_errors: list[str] = []
@@ -664,7 +694,8 @@ def run_one(
                 jsonl_append(power_path, record)
                 power_records.append(record)
                 last_power = time.monotonic()
-            last_log_offset, _ = drain_server_log(log_path, last_log_offset, server_log_delta)
+            if log_path and not log_issue:
+                last_log_offset, log_issue = drain_server_log(log_path, last_log_offset, server_log_delta, pids)
             time.sleep(max(0.5, poll_seconds))
     except KeyboardInterrupt:
         state["transport_error"] = state.get("transport_error") or "KeyboardInterrupt; upload/analysis may still be running server-side"
@@ -672,9 +703,10 @@ def run_one(
         raise
     finally:
         worker.join(timeout=2)
-        last_log_offset, _ = drain_server_log(log_path, last_log_offset, server_log_delta)
+        elapsed_total = time.monotonic() - started
+        if log_path and not log_issue:
+            _, log_issue = drain_server_log(log_path, last_log_offset, server_log_delta, get_listener_pids(port))
 
-    elapsed_total = time.monotonic() - started
     body_bytes = state.get("body") if isinstance(state.get("body"), bytes) else b""
     (run_dir / "response.json").write_bytes(body_bytes)
     body_text = body_bytes.decode("utf-8", "replace")
@@ -707,6 +739,8 @@ def run_one(
     log_text = server_log_delta.read_text(encoding="utf-8", errors="replace") if server_log_delta.exists() else ""
     errors = extract_log_errors(log_text, api_error)
     errors.extend("Progress polling: " + item for item in progress_poll_errors[-30:])
+    if log_issue:
+        errors.append("Server log: " + log_issue)
     ffmpeg_message = None
     ffmpeg_info = raw_timings.get("ffmpeg_ocr", {}) if isinstance(raw_timings.get("ffmpeg_ocr"), dict) else {}
     if ffmpeg_info.get("message"):
@@ -805,7 +839,7 @@ def main() -> int:
     parser.add_argument("--settings", type=Path, help="Локальные настройки для сверки с live API.")
     parser.add_argument("--api-url", default=DEFAULT_API, help="Локальный API VCE.")
     parser.add_argument("--out-root", type=Path, default=DEFAULT_OUTPUT, help="Каталог приватных результатов вне Git checkout.")
-    parser.add_argument("--server-log", default=None, help="Явный путь к логу VCE.")
+    parser.add_argument("--server-log", default=None, help="Журнал текущего локального VCE. Без параметра сбор журнала выключен.")
     parser.add_argument("--interval", type=float, default=2.0, help="Частота опроса прогресса/процессов, секунд.")
     parser.add_argument("--baseline-only", action="store_true", help="Проверить только базовый профиль.")
     parser.add_argument("--no-combined", action="store_true", help="Пропустить заключительный all-experimental прогон.")
@@ -825,7 +859,7 @@ def main() -> int:
     if not settings_path.is_file():
         raise RuntimeError(f"Не найден файл настроек {settings_path}. Установите/запустите VCE из README.")
     if not (api_is_ready(api_url) if args.dry_run else maybe_start_app(api_url)):
-        raise RuntimeError(f"VCE API не отвечает на {api_url}. Откройте VideoContext Engine.app и проверьте ~/Library/Logs/VideoContext Engine/server.log.")
+        raise RuntimeError(f"VCE API не отвечает на {api_url}. Откройте VideoContext Engine.app и проверьте журнал запущенного экземпляра.")
 
     port = urllib.parse.urlsplit(api_url).port or (443 if api_url.startswith("https:") else 80)
     properties, progress_template, _ = load_api_schema(api_url)
@@ -860,7 +894,7 @@ def main() -> int:
     else:
         raise RuntimeError("Папка результатов должна быть вне checkout проекта; используйте ~/Downloads/VCE_Full_Profile_Benchmark.")
 
-    log_path = pick_log(args.server_log)
+    log_path = pick_log(args.server_log, api_url)
     if args.dry_run:
         pow_cmd, pow_mode = None, "dry_run"
     elif args.no_powermetrics:
@@ -874,6 +908,7 @@ def main() -> int:
         "video_size_mib": round(video.stat().st_size / (1024 ** 2), 2), "video_duration_seconds": video_duration,
         "video_sha256": sha256_file(video), "project_path": str(project), "settings_path": str(settings_path),
         "settings_sha256": sha256_file(settings_path), "api_url": api_url,
+        "server_log": str(log_path.path) if log_path else None, "server_log_pid": log_path.pid if log_path else None,
         "active_settings_differences_vs_file": differences, "missing_openapi_fields": missing_fields,
         "ffmpeg_ocr_available": active_settings.get("ffmpeg_ocr_available"), "ffmpeg_ocr_reason": active_settings.get("ffmpeg_ocr_reason"),
         "base_profile": base_fields, "plan": [{"key": k, "label": label, "overrides": changes} for k, label, changes in plan],
@@ -889,9 +924,11 @@ def main() -> int:
         return 0
 
     # Avoid overlapping analysis runs on the same engine / unified-memory GPU.
-    server_log = log_path
-    if server_log and server_log.exists():
-        tail = server_log.read_text(encoding="utf-8", errors="replace")[-2_000_000:]
+    if log_path:
+        with log_path.path.open("rb") as source:
+            size = log_path.checked_size(os.fstat(source.fileno()))
+            source.seek(max(0, size - 2_000_000))
+            tail = source.read().decode("utf-8", errors="replace")
         job_ids = list(dict.fromkeys(re.findall(r"/api/v1/progress/(ui_[A-Za-z0-9_-]+)", tail)))[-20:]
         for old_job in reversed(job_ids):
             try:
@@ -912,7 +949,7 @@ def main() -> int:
     print("Источник:", video)
     print("Видео: %.2f MiB; длительность: %s s" % (manifest["video_size_mib"], video_duration if video_duration is not None else "unknown"))
     print("Unified memory:", manifest["memory_gib"], "GiB; profile resolution:", base_fields.get("vlm_resolution"))
-    print("API:", api_url, "| server log:", log_path or "not found")
+    print("API:", api_url, "| server log:", log_path.path if log_path else "не запрошен")
     print("powermetrics:", pow_mode, "| OCR FFmpeg available:", active_settings.get("ffmpeg_ocr_available"))
     if differences:
         print("WARN: локальный settings.json отличается от live API; для тестов используется active API settings.")

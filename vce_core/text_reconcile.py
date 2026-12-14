@@ -35,12 +35,28 @@ def _statement_key(text: str) -> str:
     return " ".join(text.split()).rstrip(".")
 
 
+_CONTEXT_GLYPHS = str.maketrans({
+    "«": '"', "»": '"', "„": '"', "“": '"', "”": '"',
+    "‘": "'", "’": "'", "–": "—", "―": "—", "。": ".", "！": "!",
+})
+_CONTEXT_DASH = re.compile(r"(?<=[^\W\d_])(?: *— *| +- +)(?=[^\W\d_])")
+_CONTEXT_STOP = re.compile(r"(?<=[^\W\d_]) *!+(?= |$)")
+
+
+def _speech_context_key(text: str) -> str:
+    # Normalize typography only to detect omitted context. Evidence and displayed text stay exact.
+    value = _statement_key(text).casefold().translate(_CONTEXT_GLYPHS)
+    if len(value) > 1 and value[0] == value[-1] == '"':
+        value = _statement_key(value[1:-1])
+    value = _CONTEXT_DASH.sub(" — ", value)
+    # An exclamation after a number can be part of a mathematical expression.
+    return _CONTEXT_STOP.sub(".", value).rstrip(" .")
+
+
 def _is_speech_excerpt(text: str, speech: str) -> bool:
-    """Identify a literal part of a scene's speech, without inferring that it stands alone."""
-    excerpt = _statement_key(text).casefold()
-    if len(excerpt) > 1 and (excerpt[0], excerpt[-1]) in (("«", "»"), ("“", "”"), ('"', '"')):
-        excerpt = _statement_key(excerpt[1:-1])
-    utterance = _statement_key(speech).casefold()
+    """Identify a literal part of a scene's speech despite neutral typographic edits."""
+    excerpt = _speech_context_key(text)
+    utterance = _speech_context_key(speech)
     if not excerpt or not utterance or excerpt == utterance:
         return False
     return re.search(rf"(?<!\w){re.escape(excerpt)}(?!\w)", utterance) is not None

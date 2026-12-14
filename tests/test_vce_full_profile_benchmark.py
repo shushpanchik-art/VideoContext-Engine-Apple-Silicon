@@ -4,6 +4,7 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "vce_full_profile_benchmark.py"
@@ -13,6 +14,57 @@ SPEC.loader.exec_module(BENCH)
 
 
 class VCEFullProfileBenchmarkTests(unittest.TestCase):
+    def test_omitted_log_never_selects_an_existing_historical_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            historical = Path(temp) / "previous-run.log"
+            historical.write_text("historical")
+            with patch.object(BENCH, "LOG_CANDIDATES", [historical], create=True):
+                self.assertIsNone(BENCH.pick_log(None))
+
+    def test_explicit_log_must_belong_to_the_current_listener_and_be_writable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "current log.log"
+            log.write_text("baseline")
+            with patch.object(BENCH, "http_json", return_value=(200, {"pid": 123}, "")), \
+                    patch.object(BENCH, "get_listener_pids", return_value=[123]) as listeners, \
+                    patch.object(BENCH, "run_command", return_value=(0, "p123\nf3\nar\n", "")) as lsof:
+                with self.assertRaisesRegex(RuntimeError, "--server-log"):
+                    BENCH.pick_log(str(log))
+                lsof.return_value = (0, "p123\nf1\naw\n", "")
+                source = BENCH.pick_log(str(log))
+                self.assertEqual((source.path, source.pid), (log.resolve(), 123))
+                self.assertEqual((source.device, source.inode), (log.stat().st_dev, log.stat().st_ino))
+                self.assertEqual(lsof.call_args.args[0][-2:], ["--", str(log.resolve())])
+                listeners.return_value = [123, 456]
+                with self.assertRaisesRegex(RuntimeError, "--server-log"):
+                    BENCH.pick_log(str(log))
+            with self.assertRaisesRegex(RuntimeError, "--server-log"):
+                BENCH.pick_log(str(Path(temp) / "missing.log"))
+
+    def test_log_capture_does_not_read_a_rotated_file_or_a_new_listener(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            log = base / "server.log"
+            log.write_text("previous\n")
+            target = base / "delta.log"
+            with patch.object(BENCH, "http_json", return_value=(200, {"pid": 123}, "")), \
+                    patch.object(BENCH, "get_listener_pids", return_value=[123]), \
+                    patch.object(BENCH, "run_command", return_value=(0, "p123\nf1\naw\n", "")):
+                source = BENCH.pick_log(str(log))
+            before = log.stat().st_size
+            with log.open("a") as out:
+                out.write("current\n")
+            offset, error = BENCH.drain_server_log(source, before, target, [123])
+            self.assertIsNone(error)
+            self.assertEqual(target.read_text(), "current\n")
+            self.assertIsNotNone(BENCH.drain_server_log(source, offset, target, [456])[1])
+            log.write_text("truncated\n")
+            self.assertIsNotNone(BENCH.drain_server_log(source, offset, target, [123])[1])
+            log.rename(base / "rotated.log")
+            log.write_text("foreign\n")
+            self.assertIsNotNone(BENCH.drain_server_log(source, offset, target, [123])[1])
+            self.assertEqual(target.read_text(), "current\n")
+
     def test_quality_profile_is_hardware_aware_and_keeps_ocr(self):
         keys = {
             "analysis_mode", "skip_audio", "skip_visual", "vlm_model", "whisper_model",

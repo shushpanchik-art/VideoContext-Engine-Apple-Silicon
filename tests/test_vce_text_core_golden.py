@@ -278,6 +278,65 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.assertEqual(scene["audio_transcript"], speech)
         self.assertEqual(scene["ocr_text"], initial)
 
+    def test_typographic_edits_do_not_detach_a_claim_from_spoken_context(self):
+        cases = (
+            ("Prototype is approved. That was provisional; the board rejected it.",
+             "Prototype is approved!"),
+            ("Узел – безопасен. Это было предварительное мнение; испытание выявило опасность.",
+             "Узел — безопасен."),
+            ("The engineer said “calibration passed”. A second measurement disproved that.",
+             'The engineer said «calibration passed».'),
+        )
+        for speech, echo in cases:
+            with self.subTest(echo=echo):
+                scene = {"scene_id": 1, "start": 12, "audio_transcript": speech, "ocr_text": echo}
+                original = copy.deepcopy(scene)
+                payload = {
+                    "executive_summary": "Синтетический отчёт.", "topics": [],
+                    "key_points": [{"scene_id": 1, "text": echo}],
+                    "scene_enrichment": [{"scene_id": 1, "improved_description": echo, "key_points": [echo]}],
+                }
+                result = core.postprocess_text_llm_payload(payload, [scene])
+                quoted = f"«{speech.removesuffix('.')}»"
+                point, = result["key_points"]
+                self.assertIn(quoted, point["text"])
+                self.assertEqual(point["evidence"], ["speech"])
+                enrichment = result["scene_enrichment"][0]
+                self.assertIn(quoted, enrichment["improved_description"])
+                self.assertNotIn(echo, enrichment["key_points"])
+                self.assertEqual(scene, original)
+
+    def test_typographic_echo_is_held_in_structured_ocr_but_independent_row_survives(self):
+        initial = "Объектов группы «опор»: 12."
+        echo = 'Объектов группы "опор": 12.'
+        independent = "Объектов группы «стоек»: 3."
+        speech = initial + " После сверки число опор исправили на 8."
+        scene = {"scene_id": 1, "start": 12, "audio_transcript": speech,
+                 "ocr_text": f"{echo}\n{independent}"}
+        payload = {"executive_summary": "Синтетический отчёт.", "topics": [], "key_points": []}
+        result = core.postprocess_text_llm_payload(payload, [scene])
+        self.assertEqual(result["key_points"], [
+            {"scene_id": 1, "time": "00:00:12", "text": independent, "evidence": ["ocr"]},
+        ])
+
+    def test_typographic_matching_preserves_value_sign_units_and_negation(self):
+        cases = (
+            ("Узел – небезопасен.", "Узел — безопасен."),
+            ("Смещение – 5 мм.", "Смещение +5 мм."),
+            ("Температура: −5 °C.", "Температура: +5 °C."),
+            ("Уклон не более 1:20.", "Уклон не менее 1:20."),
+            ("Длина: 1.20 м.", "Длина: 1,20 мм."),
+        )
+        for original, other in cases:
+            with self.subTest(other=other):
+                scene = {"scene_id": 1, "start": 12, "ocr_text": other,
+                         "audio_transcript": original + " Это данные предыдущей сессии."}
+                payload = {"executive_summary": "Синтетический отчёт.", "topics": [],
+                           "key_points": [{"scene_id": 1, "text": other}]}
+                result = core.postprocess_text_llm_payload(payload, [scene])
+                point, = result["key_points"]
+                self.assertEqual((point["text"], point["evidence"]), (other, ["ocr"]))
+
     def test_standard_number_remains_as_in_generic_report(self):
         result = self._run()
         self.assertIn("СП 1.13.130.2020", result["executive_summary"])

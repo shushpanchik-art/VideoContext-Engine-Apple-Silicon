@@ -10,6 +10,8 @@ bash scripts/run_vce_full_profile_benchmark.command --video "$HOME/Downloads/vid
 
 Убери `--dry-run` после проверки плана, чтобы провести замер. По умолчанию путь к видео берётся из `VCE_VIDEO_PATH` либо `~/Downloads/video.mp4`. Поддерживаются `--api-url`, `--no-combined`, `VCE_PROJECT_DIR` и `VCE_BENCH_PYTHON`. Dry run обращается к активному локальному API и проверяет настройки без отправки видео.
 
+Для сбора журнала передай `--server-log` с путём к файлу, открытому на запись текущим процессом VCE. Раннер сверяет PID по локальному API и сохраняет этот PID в манифесте. При смене слушателя или файла чтение журнала прекращается. Без параметра доступны замеры по ответу API, прогрессу и процессам.
+
 ## Порядок прогонов
 
 1. **Baseline (`baseline_mps_sequential`):** Qwen3-VL-8B 4-bit, Whisper large, полный режим, `scene_threshold=0.15`, `min_scene_duration=1.5`, `max_scene_duration=20`, один кадр/сцену, Apple Vision OCR, аудио-признаки, word timestamps и Qwen3.5 post-processing. FFmpeg/Tesseract OCR включается только при подтверждённой поддержке в текущем локальном API; интервал 5 секунд, три CPU workers.
