@@ -4,7 +4,7 @@
 
 > Это независимая пользовательская сборка, не официальный релиз upstream. Атрибуция и условия сторонних компонентов: [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), [LICENSE](LICENSE).
 
-## Установка одной командой
+## Установка с внешней средой Python
 
 Нужен Mac с Apple Silicon и Homebrew. Откройте Terminal и выполните:
 
@@ -15,6 +15,19 @@ curl -fsSL https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engin
 Закройте приложение и остановите сервер. Подтвердите установку словом `STOP`. Установщик напечатает выбранный SHA, подготовит новый проект и окружение Python, перенесёт настройки и проверит запуск подписанного приложения. При обновлении прежний проект остаётся на месте. Для сборки нужны Xcode Command Line Tools.
 
 [Подробная инструкция и ручная установка](docs/INSTALL_FROM_PUBLIC_REPO.md).
+
+## Автономное приложение macOS
+
+`macos/build_embedded.py` собирает `.app` из этого же кода и ранее проверенного
+локального Apple Silicon runtime. Python, зависимости двигателя, FFmpeg и
+ffprobe находятся внутри `.app`. Весов моделей, Tesseract и дополнительных
+языковых словарей в пакете нет. Автономный пакет обновляется таким же пакетом.
+
+Сборщику нужны подписанный локальный runtime, его проверенный манифест SHA-256,
+иконка и новый каталог назначения. Список аргументов доступен через
+`python3 macos/build_embedded.py --help`. Сборка в отдельном каталоге не меняет
+установленное приложение. Подпись готового пакета проверяется через
+`codesign --verify --deep --strict`.
 
 ## Скачать исходники ZIP
 
@@ -48,9 +61,11 @@ ZIP содержит исходный код и установщики, но н�
 
 При первом анализе Whisper и VLM загружают выбранные модели в пользовательский кэш Hugging Face/MLX. Модели занимают несколько гигабайт и намеренно не включены в исходный ZIP. Размер и время загрузки зависят от выбранных моделей и скорости сети.
 
-Настройки находятся в `~/VideoContext-Engine/videocontext_settings.json`. Пример профиля: [config/videocontext_settings.apple_silicon.example.json](config/videocontext_settings.apple_silicon.example.json). Исходные видео и готовые отчёты остаются на компьютере пользователя.
+Настройки автономного приложения находятся в `~/Library/Application Support/VideoContext Engine/settings.json`. В установке с внешней средой они лежат в `videocontext_settings.json` рядом с исходниками проекта. Пример профиля: [config/videocontext_settings.apple_silicon.example.json](config/videocontext_settings.apple_silicon.example.json). Исходные видео и готовые отчёты остаются на компьютере пользователя.
 
-## Языки OCR
+## Языки OCR и отчёта
+
+Первый выбранный язык задаёт язык итогового отчёта. Выбранные языки направляют OCR по доступным наборам Apple Vision и Tesseract. В штатном режиме Whisper автоматически определяет язык всей аудиодорожки.
 
 Установщик предлагает опционально установить Tesseract и дополнительные языковые данные `tesseract-lang`. Без них Tesseract-языки будут отображаться как недоступные; Apple Vision использует системную поддержку macOS, Whisper — встроенные языки установленной модели. Для установки дополнительных языков Tesseract позже используйте:
 

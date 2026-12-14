@@ -542,7 +542,13 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 # --- SETTINGS ---
 
-SETTINGS_FILE = Path(__file__).with_name("videocontext_settings.json")
+VCE_EMBEDDED_LOCAL = os.environ.get("VCE_EMBEDDED_LOCAL") == "1"
+VCE_VERIFY_INSTALL = VCE_EMBEDDED_LOCAL and os.environ.get("VCE_VERIFY_INSTALL") == "1"
+if VCE_EMBEDDED_LOCAL:
+    from vce_core.settings_location import settings_location
+    SETTINGS_FILE = settings_location(__file__)
+else:
+    SETTINGS_FILE = Path(__file__).with_name("videocontext_settings.json")
 
 def load_user_settings() -> Dict[str, Any]:
     try:
@@ -558,15 +564,8 @@ def load_user_settings() -> Dict[str, Any]:
         return {}
 
 USER_SETTINGS = load_user_settings()
-VCE_REQUEST_DOMAIN_PROFILE: contextvars.ContextVar = contextvars.ContextVar(
-    "vce_request_domain_profile", default=None
-)
 
 def setting(name: str, fallback: Any) -> Any:
-    if name == "domain_profile":
-        request_profile = VCE_REQUEST_DOMAIN_PROFILE.get()
-        if request_profile is not None:
-            return request_profile
     return USER_SETTINGS.get(name, fallback)
 
 
@@ -604,7 +603,7 @@ WHISPER_CACHE: Dict[str, Any] = {}
 
 # --- CONFIGURATION GLOBALE ---
 
-PORT_SERVEUR = 7555
+PORT_SERVEUR = 48973 if VCE_VERIFY_INSTALL else 7555
 
 DEFAULT_VLM_MODEL_MLX = "mlx-community/Qwen3-VL-8B-Instruct-4bit"
 DEFAULT_VLM_REPO_GGUF = "Qwen/Qwen3-VL-8B-Instruct-GGUF"
@@ -686,13 +685,8 @@ JOB_PROGRESS_PHASE_BOUNDS_COLD = {
 # unit-tested without ML dependencies. The engine re-exports it for backward compatibility.
 from vce_core.text_reconcile import (
     _text_llm_normalize_list,
-    _add_evidence_grounding_to_summary,
     postprocess_text_llm_payload,
-    configure_settings_reader as _vce_core_configure_settings,
 )
-
-# Let the core module resolve settings through this request-aware reader.
-_vce_core_configure_settings(setting)
 
 
 def set_job_progress(
@@ -1128,7 +1122,6 @@ class MLXEngine(VLMProvider):
                 imgs,
                 max_tokens=max_tokens,
                 verbose=False,
-                temp=0.0,
             )
         except Exception as original_error:
             if not is_gpu_memory_error(original_error):
@@ -1154,7 +1147,6 @@ class MLXEngine(VLMProvider):
                         retry_input,
                         max_tokens=max_tokens,
                         verbose=False,
-                        temp=0.0,
                     )
                     print(f"✅ VLM восстановился на разрешении до {retry_side}px.")
                     _vce_report_vlm_retry(retry_metadata, original_sizes, [image.size for image in retry_images])
@@ -1407,60 +1399,63 @@ def detect_scenes(
     tesseract_scene_clock=None,
 ) -> List[Dict[str, float]]:
     cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise ValueError("Could not read the video.")
+    try:
+        if not cap.isOpened():
+            raise ValueError("Could not read the video.")
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    frame_interval = int(fps)
-    scenes = []
-    last_hist = None
-    start_sec = 0.0
-    prev_sec = 0.0
-    frame_idx = 0
-    if tesseract_scene_clock is not None:
-        tesseract_scene_clock.update(fps=fps, aligned=np.isfinite(fps) and fps > 0, max_drift=0.0)
+        reported_fps = cap.get(cv2.CAP_PROP_FPS)
+        valid_fps = bool(np.isfinite(reported_fps) and reported_fps > 0)
+        fps = reported_fps if valid_fps else 25.0
+        frame_interval = max(1, int(fps))
+        scenes = []
+        last_hist = None
+        start_sec = 0.0
+        frame_idx = 0
+        if tesseract_scene_clock is not None:
+            tesseract_scene_clock.update(fps=fps, aligned=valid_fps, max_drift=0.0)
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
 
-        if tesseract_scene_clock is not None and tesseract_scene_clock["aligned"]:
-            actual_sec = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
-            drift = abs(actual_sec - frame_idx / fps)
-            if not np.isfinite(drift) or drift > _VCE_TESSERACT_CLOCK_TOLERANCE:
-                tesseract_scene_clock["aligned"] = False
-            else:
-                tesseract_scene_clock["max_drift"] = max(tesseract_scene_clock["max_drift"], drift)
-        if frame_idx % frame_interval == 0:
-            curr_sec = frame_idx / fps
-            hist = compute_hsv_histogram(frame)
-            is_visual_change = False
+            if tesseract_scene_clock is not None and tesseract_scene_clock["aligned"]:
+                actual_sec = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+                drift = abs(actual_sec - frame_idx / fps)
+                if not np.isfinite(drift) or drift > _VCE_TESSERACT_CLOCK_TOLERANCE:
+                    tesseract_scene_clock["aligned"] = False
+                else:
+                    tesseract_scene_clock["max_drift"] = max(tesseract_scene_clock["max_drift"], drift)
+            if frame_idx % frame_interval == 0:
+                curr_sec = frame_idx / fps
+                hist = compute_hsv_histogram(frame)
+                is_visual_change = False
 
-            if last_hist is not None:
-                score = cv2.compareHist(last_hist, hist, cv2.HISTCMP_CORREL)
-                if (1.0 - score) > threshold:
-                    is_visual_change = True
+                if last_hist is not None:
+                    score = cv2.compareHist(last_hist, hist, cv2.HISTCMP_CORREL)
+                    is_visual_change = (1.0 - score) > threshold
 
-            duration_ok = (curr_sec - start_sec) >= min_duration
-            force_cut = (curr_sec - start_sec) >= max_duration
+                duration_ok = (curr_sec - start_sec) >= min_duration
+                force_cut = (curr_sec - start_sec) >= max_duration
 
-            if (is_visual_change and duration_ok) or force_cut:
-                scenes.append({"start": start_sec, "end": prev_sec})
-                start_sec = curr_sec
+                if (is_visual_change and duration_ok) or force_cut:
+                    scenes.append({"start": start_sec, "end": curr_sec})
+                    start_sec = curr_sec
 
-            last_hist = hist
-            prev_sec = curr_sec
+                last_hist = hist
 
-        frame_idx += 1
+            frame_idx += 1
 
-    if prev_sec > start_sec:
-        scenes.append({"start": start_sec, "end": prev_sec})
+        end_sec = frame_idx / fps
+        if end_sec > start_sec:
+            scenes.append({"start": start_sec, "end": end_sec})
+        if tesseract_scene_clock is not None:
+            tesseract_scene_clock["decoded_frames"] = frame_idx
+        return scenes
+    finally:
+        cap.release()
 
-    cap.release()
-    if tesseract_scene_clock is not None:
-        tesseract_scene_clock["decoded_frames"] = frame_idx
-    return scenes
+
 def _vce_auto_download_dimension(
     vlm_resolution: int,
     analysis_mode: str,
@@ -1598,7 +1593,165 @@ def sample_keyframes_for_scene(
     return frames
 
 
-def apple_vision_ocr(image: Image.Image) -> str:
+# VCE_RECOGNITION_LANGUAGES_V1
+_VCE_RECOGNITION_LANGUAGE_CATALOG = {
+    "ru": {"name": "Русский", "vision": "ru-RU", "tesseract": "rus"},
+    "en": {"name": "English", "vision": "en-US", "tesseract": "eng"},
+    "pt": {"name": "Português", "vision": "pt-BR", "tesseract": "por"},
+    "es": {"name": "Español", "vision": "es-ES", "tesseract": "spa"},
+    "fr": {"name": "Français", "vision": "fr-FR", "tesseract": "fra"},
+    "de": {"name": "Deutsch", "vision": "de-DE", "tesseract": "deu"},
+    "it": {"name": "Italiano", "vision": "it-IT", "tesseract": "ita"},
+    "nl": {"name": "Nederlands", "vision": "nl-NL", "tesseract": "nld"},
+    "pl": {"name": "Polski", "vision": "pl-PL", "tesseract": "pol"},
+    "tr": {"name": "Türkçe", "vision": "tr-TR", "tesseract": "tur"},
+    "uk": {"name": "Українська", "vision": "uk-UA", "tesseract": "ukr"},
+    "zh": {"name": "中文（简体）", "vision": "zh-Hans", "tesseract": "chi_sim"},
+    "ja": {"name": "日本語", "vision": "ja-JP", "tesseract": "jpn"},
+    "ko": {"name": "한국어", "vision": "ko-KR", "tesseract": "kor"},
+    "ar": {"name": "العربية", "vision": "ar-SA", "tesseract": "ara"},
+}
+_VCE_DEFAULT_RECOGNITION_LANGUAGES = ["ru", "en"]
+
+
+def _vce_normalize_recognition_languages(value):
+    """Normalize a user selection and reject unknown language identifiers."""
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.startswith("["):
+            try:
+                value = json.loads(raw)
+            except Exception as exc:
+                raise ValueError("recognition_languages должен быть JSON-массивом") from exc
+        else:
+            value = [part.strip() for part in raw.split(",") if part.strip()]
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("recognition_languages должен быть списком языковых кодов")
+    result = []
+    for item in value:
+        code = str(item or "").strip().lower()
+        if code not in _VCE_RECOGNITION_LANGUAGE_CATALOG:
+            raise ValueError("Неподдерживаемый язык распознавания: " + code)
+        if code not in result:
+            result.append(code)
+    if not result:
+        raise ValueError("Выберите хотя бы один язык распознавания")
+    return result
+
+
+def _vce_legacy_apple_languages(value):
+    """Migrate legacy Vision locale preferences to the shared language codes."""
+    locale_to_code = {
+        data["vision"].lower(): code
+        for code, data in _VCE_RECOGNITION_LANGUAGE_CATALOG.items()
+    }
+    result = []
+    for locale in value if isinstance(value, list) else []:
+        code = locale_to_code.get(str(locale).strip().lower())
+        if code and code not in result:
+            result.append(code)
+    return result or list(_VCE_DEFAULT_RECOGNITION_LANGUAGES)
+
+
+def _vce_whisper_supported_languages():
+    """Return language codes implemented by the installed Whisper tokenizer."""
+    try:
+        from whisper.tokenizer import LANGUAGES
+        return set(LANGUAGES.keys())
+    except Exception:
+        try:
+            from mlx_whisper.tokenizer import LANGUAGES
+            return set(LANGUAGES.keys())
+        except Exception:
+            return set()
+
+
+def _vce_vision_supported_languages():
+    """Ask the installed macOS Vision framework for real OCR locale support."""
+    try:
+        import Vision
+        request = Vision.VNRecognizeTextRequest.alloc().init()
+        response = request.supportedRecognitionLanguagesAndReturnError_(None)
+        values = response[0] if isinstance(response, tuple) else response
+        return {str(item) for item in (values or [])}
+    except Exception as exc:
+        print("[VCE languages] Vision availability query failed: " + str(exc)[:240])
+        return set()
+
+
+def _vce_tesseract_installed_languages():
+    """Read installed traineddata names from the local Tesseract binary."""
+    binary = _vce_which_binary("tesseract")
+    if not binary:
+        return set()
+    try:
+        proc = subprocess.run(
+            [binary, "--list-langs"], capture_output=True, text=True,
+            timeout=15, check=False,
+        )
+        raw = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        found = {
+            line.strip() for line in raw.splitlines()
+            if re.fullmatch(r"[A-Za-z0-9_]+", line.strip())
+        }
+        return {item for item in found if item.lower() not in {"list", "available"}}
+    except Exception as exc:
+        print("[VCE languages] Tesseract language query failed: " + str(exc)[:240])
+        return set()
+
+
+def _vce_recognition_language_status():
+    """Return per-engine availability; selection remains independent of missing backends."""
+    whisper_languages = _vce_whisper_supported_languages()
+    vision_languages = _vce_vision_supported_languages()
+    tesseract_languages = _vce_tesseract_installed_languages()
+    rows = []
+    for code, item in _VCE_RECOGNITION_LANGUAGE_CATALOG.items():
+        rows.append({
+            "code": code,
+            "name": item["name"],
+            "whisper": code in whisper_languages,
+            "vision": item["vision"] in vision_languages,
+            "tesseract": item["tesseract"] in tesseract_languages,
+        })
+    return rows
+
+
+def _vce_effective_vision_locales(recognition_languages=None):
+    requested = _vce_normalize_recognition_languages(
+        setting("recognition_languages", _VCE_DEFAULT_RECOGNITION_LANGUAGES)
+        if recognition_languages is None else recognition_languages
+    )
+    available = _vce_vision_supported_languages()
+    return [
+        _VCE_RECOGNITION_LANGUAGE_CATALOG[code]["vision"]
+        for code in requested
+        if _VCE_RECOGNITION_LANGUAGE_CATALOG[code]["vision"] in available
+    ]
+
+
+def _vce_language_policy_prompt(recognition_languages=None):
+    requested = _vce_normalize_recognition_languages(
+        setting("recognition_languages", _VCE_DEFAULT_RECOGNITION_LANGUAGES)
+        if recognition_languages is None else recognition_languages
+    )
+    names = [
+        _VCE_RECOGNITION_LANGUAGE_CATALOG[code]["name"]
+        for code in requested
+    ]
+    primary = _VCE_RECOGNITION_LANGUAGE_CATALOG[requested[0]]["name"]
+    return (
+        "\n\nСТРОГАЯ ЯЗЫКОВАЯ ПОЛИТИКА VCE. Разрешённые языки экранного текста: "
+        + ", ".join(names) + ". Язык аналитических описаний и итогового конспекта: " + primary + ". "
+        "Используй только надписи на выбранных языках. Расшифровка Whisper служит контекстом, даже если язык речи отличается. "
+        "Не угадывай нечитаемый текст, имена, числа, команды или термины. Если фрагмент нельзя уверенно прочитать "
+        "на разрешённом языке, пропусти его или явно отметь как неразборчивый. Сохраняй точное написание "
+        "только для фактически различимых источников; не переводи и не переписывай исходные OCR/ASR-данные."
+    )
+
+
+def apple_vision_ocr(image: Image.Image, recognition_languages=None) -> str:
+
     """Extract visible text using macOS Vision via ocrmac; preserve reading order."""
     try:
         from ocrmac import ocrmac
@@ -1609,22 +1762,20 @@ def apple_vision_ocr(image: Image.Image) -> str:
         ) from exc
 
     try:
+        language_preference = _vce_effective_vision_locales(recognition_languages)
+        if not language_preference:
+            print("[VCE OCR] Apple Vision пропущен: среди выбранных языков нет установленных в Vision.")
+            return ""
         rows = ocrmac.OCR(
             image,
             recognition_level=str(setting("apple_ocr_recognition_level", "accurate")),
-            language_preference=setting("apple_ocr_languages", ["ru-RU", "en-US"]),
+            language_preference=language_preference,
             confidence_threshold=float(setting("apple_ocr_confidence", 0.30)),
             detail=True,
         ).recognize()
-    except ValueError:
-        # Some macOS/Vision combinations may not support one of the requested languages.
-        rows = ocrmac.OCR(
-            image,
-            recognition_level="accurate",
-            language_preference=None,
-            confidence_threshold=0.30,
-            detail=True,
-        ).recognize()
+    except Exception as exc:
+        print("[VCE OCR] Apple Vision не выполнил распознавание в выбранных языках: " + str(exc)[:300])
+        return ""
 
     lines = []
     seen = set()
@@ -1638,9 +1789,8 @@ def apple_vision_ocr(image: Image.Image) -> str:
         text = re.sub(r"\s+", " ", text).strip()
         if not text or confidence < float(setting("apple_ocr_confidence", 0.30)):
             continue
-        key = re.sub(r"[^\w]+", " ", text.casefold(), flags=re.UNICODE).strip()
-        if key and key not in seen:
-            seen.add(key)
+        if text not in seen:
+            seen.add(text)
             lines.append(text)
     return "\n".join(lines)
 
@@ -2095,18 +2245,6 @@ TEXT_LLM_DEFAULT_MODEL = "mlx-community/Qwen3.5-9B-MLX-4bit"
 TEXT_LLM_DEFAULT_MAX_TOKENS = 8192
 
 
-def _vce_domain_profile_instructions() -> str:
-    """Load domain-specific guidance only when a named profile is explicitly selected."""
-    profile = str(setting("domain_profile", "generic") or "generic").strip().lower()
-    if profile == "generic":
-        return ""
-    if profile == "nsrspec":
-        from domain_profiles.nsrspec import PROMPT_INSTRUCTIONS
-        return str(PROMPT_INSTRUCTIONS).strip()
-    print(f"[VCE domain profile] Unsupported profile {profile!r}; using generic instructions.")
-    return ""
-
-
 VCE_TEXT_LLM_GENERATION_DIAGNOSTICS: contextvars.ContextVar = contextvars.ContextVar(
     "vce_text_llm_generation_diagnostics", default=None
 )
@@ -2400,6 +2538,7 @@ def run_text_llm_postprocess(
     segments: List[Dict[str, Any]],
     max_tokens: int = TEXT_LLM_DEFAULT_MAX_TOKENS,
     progress_callback: Optional[Any] = None,
+    recognition_languages=None,
 ) -> Dict[str, Any]:
     """Run text-only enrichment on exactly the selected MLX or llama.cpp backend."""
     import gc
@@ -2519,10 +2658,11 @@ def run_text_llm_postprocess(
         summary_min_words = max(0, int(setting("text_llm_summary_min_words", 50)))
         summary_max_words = max(summary_min_words, int(setting("text_llm_summary_max_words", 90)))
         max_topics = max(1, int(setting("text_llm_max_topics", 15)))
-        domain_instructions = _vce_domain_profile_instructions()
         instruction = (
             "Ты — редактор и аналитик видеоконспектов. Верни только один валидный JSON-объект без Markdown и без текста вне JSON. "
-            "Все формулировки пиши на русском языке; сохраняй точное написание брендов, имён, стандартов, файлов, команд и технических терминов. "
+            "Все аналитические формулировки пиши на языке " + _VCE_RECOGNITION_LANGUAGE_CATALOG[_vce_normalize_recognition_languages(setting("recognition_languages", _VCE_DEFAULT_RECOGNITION_LANGUAGES) if recognition_languages is None else recognition_languages)[0]]["name"] + "; разрешённые языки экранного текста: " + ", ".join(_VCE_RECOGNITION_LANGUAGE_CATALOG[code]["name"] for code in _vce_normalize_recognition_languages(setting("recognition_languages", _VCE_DEFAULT_RECOGNITION_LANGUAGES) if recognition_languages is None else recognition_languages)) + ". "
+            "Учитывай расшифровку Whisper на языке источника; не реконструируй нечитаемые надписи. "
+            "Сохраняй точное написание брендов, имён, стандартов, файлов, команд и технических терминов. "
             "Используй только переданные данные; не добавляй внешние сведения и не делай выводов, которые не подтверждаются исходными источниками. "
             "Не изменяй исходные аудиорасшифровки, OCR, визуальные описания и таймкоды. Они являются доказательным слоем. "
                             "OCR — основной источник точного написания видимых названий, нормативных обозначений, "
@@ -2569,8 +2709,8 @@ def run_text_llm_postprocess(
             "Не используй scene_id, которых нет в контексте. Не утверждай, что проверка пройдена, если в источниках показано несоответствие. "
             + "\n\nПромпт согласования названий и собственных имён между ASR и OCR:\n"
             + str(setting("text_llm_name_reconciliation_prompt", TEXT_LLM_NAME_RECONCILIATION_PROMPT_DEFAULT)).strip()
-             + (f"\n\n{domain_instructions}" if domain_instructions else "")
              + "\n\n"
+             + _vce_language_policy_prompt(recognition_languages)
              + coverage_note
             + "\n\nДанные анализа (JSON):\n"
             + context_json
@@ -3008,10 +3148,11 @@ def _vce_cleanup_stale_temp_artifacts(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global vlm_engine, WHISPER_CACHE
-    _vce_cleanup_stale_temp_artifacts()
+    if not VCE_VERIFY_INSTALL:
+        _vce_cleanup_stale_temp_artifacts(project_root=Path.cwd() if VCE_EMBEDDED_LOCAL else None)
     vlm_engine = get_vlm_engine()
 
-    if str(setting("ram_mode", "ram-")).lower() == "ram+":
+    if not VCE_VERIFY_INSTALL and str(setting("ram_mode", "ram-")).lower() == "ram+":
         startup_runtime_profile = _vce_normalize_runtime_profile()
         print(f"🚀 RAM+ mode: preloading models; profile={startup_runtime_profile}...")
         if startup_runtime_profile == VCE_RUNTIME_PROFILE_MLX_PARALLEL:
@@ -3180,10 +3321,21 @@ async def download_registered_output(output_id: str):
     return FileResponse(str(output_path), filename=download_name)
 
 
+if VCE_EMBEDDED_LOCAL:
+    _VCE_ENGINE_FILE = Path(__file__).resolve()
+    _VCE_ENGINE_SHA256 = hashlib.sha256(_VCE_ENGINE_FILE.read_bytes()).hexdigest()
+
+    @app.get("/api/v1/local-instance-identity", include_in_schema=False)
+    async def local_instance_identity(request: Request):
+        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(status_code=404)
+        return {"pid": os.getpid(), "engine": str(_VCE_ENGINE_FILE), "sha256": _VCE_ENGINE_SHA256}
+
+
 @app.get("/api/v1/ui-settings", include_in_schema=False)
 async def get_ui_settings():
     """Return the persisted settings shown by the local Web UI."""
-    config_path = Path(__file__).with_name("videocontext_settings.json")
+    config_path = SETTINGS_FILE
     try:
         persisted = json.loads(config_path.read_text(encoding="utf-8"))
         if not isinstance(persisted, dict):
@@ -3191,8 +3343,7 @@ async def get_ui_settings():
     except Exception as exc:
         raise HTTPException(500, f"Не удалось прочитать настройки: {exc}")
     defaults = {
-        "analysis_mode": "full", "enable_ffmpeg_ocr": False, "ffmpeg_ocr_interval": 5,
-        "domain_profile": "generic",
+        "analysis_mode": "full", "recognition_languages": _vce_legacy_apple_languages(persisted.get("apple_ocr_languages", ["ru-RU", "en-US"])), "enable_ffmpeg_ocr": False, "ffmpeg_ocr_interval": 5,
         "ram_mode": "ram-",
         "ffmpeg_ocr_workers": 2,
         "enable_stage_timing": False,
@@ -3234,7 +3385,8 @@ async def get_ui_settings():
     defaults.setdefault("text_llm_max_topics", 15)
     defaults.setdefault("text_llm_name_reconciliation_prompt", TEXT_LLM_NAME_RECONCILIATION_PROMPT_DEFAULT)
     result = {key: persisted.get(key, defaults[key]) for key in defaults}
-    result["ffmpeg_ocr_available"], result["ffmpeg_ocr_reason"] = _vce_ffmpeg_ocr_capability()
+    result["ffmpeg_ocr_available"], result["ffmpeg_ocr_reason"] = _vce_ffmpeg_ocr_capability(result["recognition_languages"])
+    result["recognition_language_options"] = _vce_recognition_language_status()
     result["qwen35_text_stage_note"] = "Режим анализа не отключает Qwen3.5 текстовую постобработку."
     return result
 
@@ -3242,7 +3394,7 @@ async def get_ui_settings():
 @app.post("/api/v1/ui-settings", include_in_schema=False)
 async def save_ui_settings(payload: Dict[str, Any]):
     """Persist allow-listed settings without touching prompts or unrelated preferences."""
-    config_path = Path(__file__).with_name("videocontext_settings.json")
+    config_path = SETTINGS_FILE
     try:
         current = json.loads(config_path.read_text(encoding="utf-8"))
         if not isinstance(current, dict):
@@ -3288,11 +3440,13 @@ async def save_ui_settings(payload: Dict[str, Any]):
     allowed_whisper = {"tiny", "base", "small", "medium", "large"}
     merged = dict(current)
     for key, value in payload.items():
-        if key == "analysis_mode":
+        if key == "recognition_languages":
+            try:
+                value = _vce_normalize_recognition_languages(value)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        elif key == "analysis_mode":
             if not isinstance(value, str) or value not in {"full", "whisper_ocr", "ocr_only"}: raise HTTPException(422, "Недопустимый сценарий анализа")
-        elif key == "domain_profile":
-            if not isinstance(value, str) or value not in {"generic", "nsrspec"}:
-                raise HTTPException(422, "Недопустимый доменный профиль")
         elif key == "runtime_profile":
             if not isinstance(value, str):
                 raise HTTPException(422, "Недопустимый профиль выполнения")
@@ -3544,72 +3698,39 @@ async def vce_favicon():
     )
     return Response(content=image_bytes, media_type="image/png", headers={"Cache-Control": "no-cache, max-age=0"})
 
-def _vce_detect_ffmpeg_ocr_backend() -> tuple[str, str, str]:
-    """Return (backend, language, status message); backend is native, tesseract-cli or unavailable."""
+# VCE_RECOGNITION_LANGUAGES_TESSERACT_V1
+
+def _vce_detect_ffmpeg_ocr_backend(recognition_languages=None) -> tuple[str, str, str]:
+    """Use only selected Tesseract traineddata that is actually installed locally."""
     ffmpeg = _vce_which_binary("ffmpeg")
-    if not ffmpeg:
-        return "unavailable", "rus+eng", "Команда ffmpeg не найдена в PATH. Apple Vision OCR продолжит работать."
-    try:
-        proc = subprocess.run(
-            [ffmpeg, "-hide_banner", "-filters"],
-            capture_output=True, text=True,
-            timeout=_vce_bounded_timeout_seconds("binary_probe_timeout", 15, 5, 120), check=False,
-        )
-        filters_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    except Exception as exc:
-        filters_text = ""
-        filter_error = str(exc)
-    else:
-        filter_error = ""
-    native_filter = bool(re.search(
-        r"(?im)^\s*\S+\s+ocr\s+V->V\s+Optical Character Recognition", filters_text
-    ))
-    # Prefer the standalone Tesseract executable where present. This avoids requiring
-    # a custom FFmpeg build and lets independent frames be OCR'd in parallel on CPU.
     tesseract = _vce_which_binary("tesseract")
-    if tesseract:
-        try:
-            lang_proc = subprocess.run(
-                [tesseract, "--list-langs"], capture_output=True, text=True,
-                timeout=_vce_bounded_timeout_seconds("binary_probe_timeout", 15, 5, 120), check=False,
-            )
-            lang_text = (lang_proc.stdout or "") + "\n" + (lang_proc.stderr or "")
-            languages = {
-                line.strip() for line in lang_text.splitlines()
-                if re.fullmatch(r"[A-Za-z0-9_]+", line.strip())
-            }
-        except Exception:
-            languages = set()
-        has_rus = "rus" in languages
-        has_eng = "eng" in languages
-        if has_rus and has_eng:
-            return "tesseract-cli", "rus+eng", "Доступен FFmpeg + Tesseract CLI (CPU), языки rus+eng; кадры распознаются параллельно."
-        if has_rus:
-            return "tesseract-cli", "rus", "Доступен FFmpeg + Tesseract CLI (CPU), язык rus. Для английского текста можно установить tesseract-lang."
-        if has_eng:
-            return (
-                "tesseract-cli",
-                "eng",
-                (
-                    "Доступен FFmpeg + Tesseract CLI (CPU), но языковые данные rus отсутствуют: "
-                    "русские надписи могут распознаваться хуже. Установи tesseract-lang."
-                ),
-            )
-        # A CLI without language data isn't a usable OCR backend.
-        lang_note = "Tesseract найден, но не обнаружены языки rus/eng."
-    else:
-        lang_note = "Команда tesseract не найдена."
-    if native_filter:
-        return "ffmpeg-filter", "rus+eng", "Доступен встроенный FFmpeg OCR/Tesseract filter."
-    details = (lang_note + " " + filter_error).strip()
-    return "unavailable", "rus+eng", (
-        details + " Установи Tesseract и языки командой: brew install tesseract tesseract-lang. "
-        "FFmpeg не будет заменён; Apple Vision OCR продолжит работать."
-    ).strip()
+    if not ffmpeg:
+        return "unavailable", "", "FFmpeg не найден; Tesseract OCR отключён, Apple Vision может продолжить работу."
+    if not tesseract:
+        return "unavailable", "", "Tesseract CLI не найден; Tesseract OCR отключён без языкового fallback."
+    selected = _vce_normalize_recognition_languages(
+        setting("recognition_languages", _VCE_DEFAULT_RECOGNITION_LANGUAGES)
+        if recognition_languages is None else recognition_languages
+    )
+    installed = _vce_tesseract_installed_languages()
+    languages = [
+        _VCE_RECOGNITION_LANGUAGE_CATALOG[code]["tesseract"]
+        for code in selected
+        if _VCE_RECOGNITION_LANGUAGE_CATALOG[code]["tesseract"] in installed
+    ]
+    if not languages:
+        return "unavailable", "", (
+            "Среди выбранных языков нет установленных Tesseract traineddata. "
+            "Установите соответствующие языковые данные; подмена на rus/eng запрещена."
+        )
+    return "tesseract-cli", "+".join(languages), (
+        "FFmpeg + Tesseract CLI доступны; используются только выбранные установленные языки: "
+        + "+".join(languages)
+    )
 
 
-def _vce_ffmpeg_ocr_capability() -> tuple[bool, str]:
-    backend, _language, message = _vce_detect_ffmpeg_ocr_backend()
+def _vce_ffmpeg_ocr_capability(recognition_languages=None) -> tuple[bool, str]:
+    backend, _language, message = _vce_detect_ffmpeg_ocr_backend(recognition_languages)
     return backend != "unavailable", message
 
 
@@ -3789,44 +3910,13 @@ def _vce_verified_ffmpeg_scene_records(records, scene_clock, scenes, fast_scene)
                       if omitted else "")
 
 
-def _vce_run_ffmpeg_ocr(video_path: str, interval_seconds: int, workers: int = 2) -> tuple[list[dict], str]:
+def _vce_run_ffmpeg_ocr(video_path: str, interval_seconds: int, workers: int = 2, recognition_languages=None) -> tuple[list[dict], str]:
     """Sample frames with FFmpeg; use native OCR filter or parallel standalone Tesseract CLI."""
-    backend, language, status = _vce_detect_ffmpeg_ocr_backend()
+    backend, language, status = _vce_detect_ffmpeg_ocr_backend(recognition_languages)
     if backend == "unavailable":
         return [], status
     interval = max(1, min(60, int(interval_seconds)))
     workers = max(1, min(8, int(workers)))
-    if backend == "ffmpeg-filter":
-        metadata_path = None
-        try:
-            with tempfile.NamedTemporaryFile(prefix="vce_ffmpeg_ocr_", suffix=".txt", delete=False) as tmp:
-                metadata_path = tmp.name
-            # Escape filtergraph-special path characters. No shell is involved.
-            escaped_path = metadata_path.replace("\\", "\\\\").replace(":", r"\:").replace(",", r"\,").replace("'", r"\'")
-            vf = f"fps=1/{interval},ocr=language={language},metadata=mode=print:file='{escaped_path}'"
-            proc = subprocess.run(
-                [_vce_which_binary("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error",
-                 "-threads", "2", "-i", str(video_path), "-vf", vf,
-                 "-an", "-sn", "-dn", "-f", "null", "-"],
-                capture_output=True, text=True,
-                timeout=_vce_bounded_timeout_seconds("ffmpeg_ocr_timeout", 1800, 60, 7200), check=False,
-            )
-            if proc.returncode != 0:
-                details = ((proc.stderr or "").strip().splitlines()[-4:])
-                return [], "Встроенный FFmpeg OCR завершился с ошибкой: " + (" | ".join(details) or f"код {proc.returncode}")
-            raw = Path(metadata_path).read_text(encoding="utf-8", errors="replace") if Path(metadata_path).exists() else ""
-            records = _vce_parse_ffmpeg_ocr_metadata(raw)
-            return records, "" if records else "Встроенный OCR выполнился, но не вернул распознанного текста."
-        except Exception as exc:
-            return [], f"Не удалось выполнить встроенный FFmpeg OCR: {exc}"
-        finally:
-            if metadata_path:
-                try:
-                    Path(metadata_path).unlink(missing_ok=True)
-                except Exception:
-                    # Removing an OCR metadata tempfile is best-effort and must not mask OCR output.
-                    pass
-
     ffmpeg = _vce_which_binary("ffmpeg")
     tesseract = _vce_which_binary("tesseract")
     if not ffmpeg or not tesseract:
@@ -3925,9 +4015,8 @@ def _vce_ffmpeg_ocr_scene_text(records: list[dict], scene_start: float, scene_en
                    if "source_pts" in record else scene_start <= stamp < scene_end)
         if not belongs or not text:
             continue
-        key = re.sub(r"[^\w]+", " ", text.casefold(), flags=re.UNICODE).strip()
-        if key and key not in seen:
-            seen.add(key)
+        if text not in seen:
+            seen.add(text)
             output.append(text)
     return "\n".join(output)
 
@@ -3937,12 +4026,11 @@ def _vce_merge_ocr_sources(apple_text: str, ffmpeg_text: str) -> str:
     apple = str(apple_text or "").strip()
     candidates = [line.strip() for line in str(ffmpeg_text or "").splitlines() if line.strip()]
     existing = {
-        re.sub(r"[^\w]+", " ", line.casefold(), flags=re.UNICODE).strip()
-        for line in apple.splitlines() if line.strip()
+        " ".join(line.split()) for line in apple.splitlines() if line.strip()
     }
     extra = []
     for line in candidates:
-        key = re.sub(r"[^\w]+", " ", line.casefold(), flags=re.UNICODE).strip()
+        key = " ".join(line.split())
         if key and key not in existing:
             existing.add(key)
             extra.append(line)
@@ -4062,11 +4150,11 @@ def _vce_transcribe_audio_safe(
         )
 
 
-def _vce_run_ffmpeg_ocr_timed(video_path: str, interval_seconds: int, workers: int = 2) -> tuple[list[dict], str, float]:
+def _vce_run_ffmpeg_ocr_timed(video_path: str, interval_seconds: int, workers: int = 2, recognition_languages=None) -> tuple[list[dict], str, float]:
     """Return OCR records, status and actual OCR wall time; never fail the video job."""
     started = time.perf_counter()
     try:
-        records, message = _vce_run_ffmpeg_ocr(video_path, interval_seconds, workers)
+        records, message = _vce_run_ffmpeg_ocr(video_path, interval_seconds, workers, recognition_languages)
     except Exception as exc:
         records, message = [], f"FFmpeg/Tesseract OCR пропущен без остановки анализа: {exc}"
     return records, message, round(time.perf_counter() - started, 3)
@@ -4128,16 +4216,18 @@ def _vce_adaptive_keyframe_limit(scene, configured_max):
     return max(1, min(limit, recommended))
 
 
-def _vce_cached_apple_vision_ocr(image):
+def _vce_cached_apple_vision_ocr(image, recognition_languages=None):
     """Cache OCR text for byte-identical images, with a bounded per-process cache."""
     digest = hashlib.sha256()
     digest.update(str(getattr(image, "mode", "")).encode("utf-8"))
     digest.update(str(getattr(image, "size", "")).encode("utf-8"))
     digest.update(image.tobytes())
+    selected = _vce_normalize_recognition_languages(setting("recognition_languages", _VCE_DEFAULT_RECOGNITION_LANGUAGES) if recognition_languages is None else recognition_languages)
+    digest.update("|".join(selected).encode("utf-8"))
     key = digest.hexdigest()
     if key in _VCE_OCR_CACHE:
         return _VCE_OCR_CACHE[key]
-    result = apple_vision_ocr(image)
+    result = apple_vision_ocr(image, selected)
     if len(_VCE_OCR_CACHE) >= _VCE_OCR_CACHE_MAX:
         _VCE_OCR_CACHE.pop(next(iter(_VCE_OCR_CACHE)))
     _VCE_OCR_CACHE[key] = result
@@ -4152,14 +4242,13 @@ def _vce_detect_scenes_fast(video_path, threshold, min_duration, max_duration):
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
     frame_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
     duration = frame_count / fps if fps > 0 and frame_count > 0 else 0.0
-    if duration <= 0:
+    if not np.isfinite(duration) or duration <= 0:
         cap.release()
         return detect_scenes(video_path, threshold, min_duration, max_duration)
 
     scenes = []
     last_hist = None
     start_sec = 0.0
-    prev_sec = 0.0
     sample_sec = 0.0
     sample_interval = 1.0
     try:
@@ -4185,18 +4274,15 @@ def _vce_detect_scenes_fast(video_path, threshold, min_duration, max_duration):
             duration_ok = (sample_sec - start_sec) >= min_duration
             force_cut = (sample_sec - start_sec) >= max_duration
             if (is_visual_change and duration_ok) or force_cut:
-                scenes.append({"start": start_sec, "end": prev_sec})
+                scenes.append({"start": start_sec, "end": sample_sec})
                 start_sec = sample_sec
             last_hist = hist
-            prev_sec = sample_sec
             sample_sec += sample_interval
     finally:
         cap.release()
 
-    if prev_sec > start_sec:
-        scenes.append({"start": start_sec, "end": min(prev_sec, duration)})
-    if not scenes and duration > 0:
-        scenes.append({"start": 0.0, "end": duration})
+    if duration > start_sec:
+        scenes.append({"start": start_sec, "end": duration})
     return scenes
 @app.post("/api/v1/server/shutdown", include_in_schema=False)
 async def _vce_shutdown_server(request: Request):
@@ -4797,6 +4883,7 @@ async def analyze_video(
         bool(setting("word_timestamps", True)),
         description="Временные метки отдельных слов Whisper для привязки речи к сценам",
     ),
+    recognition_languages_json: str = Form("", description="JSON-массив разрешённых языков распознавания"),
 
     enable_audio_features: bool = Form(
         bool(setting("enable_audio_features", True)), description="Calculate audio features for each scene (default: enabled)"
@@ -4810,7 +4897,6 @@ async def analyze_video(
     text_llm_enabled: bool = Form(bool(setting("text_llm_enabled", True))),
     text_llm_model: str = Form(str(setting("text_llm_model", TEXT_LLM_DEFAULT_MODEL))),
     text_llm_max_tokens: int = Form(int(setting("text_llm_max_tokens", TEXT_LLM_DEFAULT_MAX_TOKENS)), ge=1024, le=8192),
-    domain_profile: str = Form(str(setting("domain_profile", "generic")), description="generic | nsrspec"),
     analysis_mode: str = Form(str(setting("analysis_mode", "full")), description="full | whisper_ocr | ocr_only"),
     enable_ffmpeg_ocr: bool = Form(bool(setting("enable_ffmpeg_ocr", False)), description="Дополнительный OCR через FFmpeg/Tesseract"),
     ffmpeg_ocr_interval: int = Form(int(setting("ffmpeg_ocr_interval", 5)), ge=1, le=60, description="Интервал выборки FFmpeg OCR, секунд"),
@@ -4837,14 +4923,17 @@ async def analyze_video(
         raise HTTPException(422, str(exc)) from exc
     # Accept the legacy flag only when it agrees with the canonical runtime profile.
     _vce_validate_legacy_mlx_whisper_flag(enable_mlx_whisper, runtime_profile)
-    domain_profile = str(domain_profile or "generic").strip().lower()
-    if domain_profile not in {"generic", "nsrspec"}:
-        raise HTTPException(422, "Недопустимый доменный профиль")
     if runtime_profile == VCE_RUNTIME_PROFILE_BASELINE:
         print("[VCE execution] baseline_mps_sequential: PyTorch Whisper/MPS (CPU fallback) -> MLX/Metal VLM -> MLX/Metal Text LLM", flush=True)
     else:
         print("[VCE execution] mlx_parallel: MLX Whisper/CPU overlaps MLX/Metal VLM; Text LLM remains MLX/Metal", flush=True)
 
+    try:
+        recognition_languages = _vce_normalize_recognition_languages(
+            recognition_languages_json if recognition_languages_json.strip() else setting("recognition_languages", _VCE_DEFAULT_RECOGNITION_LANGUAGES)
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     analysis_mode = (analysis_mode or "full").strip().lower()
     ram_mode = str(ram_mode or "ram-").strip().lower()
     if ram_mode not in {"ram-", "ram+"}:
@@ -4909,14 +4998,15 @@ async def analyze_video(
     temp_path = None
     cap = None
     owns_temp_path = False
-    output_directory = Path.cwd()
+    output_directory = Path.home() / "Downloads" if VCE_EMBEDDED_LOCAL else Path.cwd()
+    if VCE_EMBEDDED_LOCAL:
+        output_directory.mkdir(parents=True, exist_ok=True)
     source_name = "Unknown"
     _vce_diagnostic_tokens = (
         (VCE_BACKEND_DIAGNOSTICS, VCE_BACKEND_DIAGNOSTICS.set({})),
         (VCE_MLX_RUNTIME_DIAGNOSTICS, VCE_MLX_RUNTIME_DIAGNOSTICS.set({})),
         (VCE_TEXT_LLM_GENERATION_DIAGNOSTICS, VCE_TEXT_LLM_GENERATION_DIAGNOSTICS.set({})),
     )
-    _vce_domain_profile_token = VCE_REQUEST_DOMAIN_PROFILE.set(domain_profile)
 
     try:
         if cancel_event.is_set():
@@ -5047,7 +5137,7 @@ async def analyze_video(
 
         set_job_progress(job_id, "detect_scenes", None, "Определяем границы сцен", indeterminate=True, stage_index=1, stage_count=6)
         print("1️⃣ Detecting scenes...")
-        ffmpeg_ocr_available, ffmpeg_ocr_reason = _vce_ffmpeg_ocr_capability()
+        ffmpeg_ocr_available, ffmpeg_ocr_reason = _vce_ffmpeg_ocr_capability(recognition_languages)
         # The witness is read-only, and only the standalone OCR route uses it.
         tesseract_scene_clock = ({} if enable_ffmpeg_ocr and ffmpeg_ocr_available
                                  and not enable_fast_scene_detection else None)
@@ -5083,7 +5173,7 @@ async def analyze_video(
             if ffmpeg_ocr_available:
                 _vce_ffmpeg_ocr_start = time.time()
                 ffmpeg_ocr_task = asyncio.create_task(asyncio.to_thread(
-                    _vce_run_ffmpeg_ocr_timed, temp_path, ffmpeg_ocr_interval, ffmpeg_ocr_workers
+                    _vce_run_ffmpeg_ocr_timed, temp_path, ffmpeg_ocr_interval, ffmpeg_ocr_workers, recognition_languages
                 ))
             else:
                 print("⚠️ [FFmpeg OCR] " + ffmpeg_ocr_reason)
@@ -5371,6 +5461,7 @@ async def analyze_video(
                                     "\n\nAdditional user instructions (follow them if possible):\n"
                                     + visual_user_prompt.strip()
                                 )
+                            full_visual_prompt += _vce_language_policy_prompt(recognition_languages)
 
                             if enable_apple_ocr:
                                 t_ocr_start = time.time()
@@ -5378,7 +5469,7 @@ async def analyze_video(
                                 ocr_parts = []
                                 for kf in keyframes:
                                     extracted = await asyncio.to_thread(
-                                        (_vce_cached_apple_vision_ocr if enable_ocr_cache else apple_vision_ocr), kf.get("original_image", kf["image"])
+                                        (_vce_cached_apple_vision_ocr if enable_ocr_cache else apple_vision_ocr), kf.get("original_image", kf["image"]), recognition_languages
                                     )
                                     if cancel_event.is_set():
                                         raise HTTPException(status_code=409, detail="Распознавание остановлено пользователем")
@@ -5565,6 +5656,7 @@ async def analyze_video(
                             "\n\nUser instructions (apply if possible):\n"
                             + summary_user_prompt.strip()
                         )
+                    full_summary_prompt += _vce_language_policy_prompt(recognition_languages)
 
                     if run_vlm and first_frame_img is not None:
                         t_vlm_start = time.time()
@@ -5605,37 +5697,6 @@ async def analyze_video(
                     vlm_engine.unload_model()
                     release_accelerator_memory('after VLM unload')
                     gc.collect()
-        import re as _vce_standard_re
-        _vce_standard_ocr_text = " ".join(
-            str(_vce_segment.get("ocr_text", "") or "")
-            for _vce_segment in final_segments
-            if isinstance(_vce_segment, dict)
-        )
-        if _vce_standard_re.search(r"\bСП\s*1\.13130\.2020\b", _vce_standard_ocr_text, _vce_standard_re.I):
-            global_summary_text = _vce_standard_re.sub(
-                r"(?i)\bСП\s*1\.13\.130\.2020\b",
-                "СП 1.13130.2020",
-                str(global_summary_text or ""),
-            )
-        import re as _vce_global_std_re
-        _vce_global_std_ocr = " ".join(
-            str(_vce_std_seg.get("ocr_text", "") or "")
-            for _vce_std_seg in final_segments
-            if isinstance(_vce_std_seg, dict)
-        )
-        if _vce_global_std_re.search(r"(?i)(?<![\w])СП\s*1\.13130\.2020(?!\d)", _vce_global_std_ocr):
-            _vce_global_summary_fixed = str(global_summary_text or "")
-            for _vce_std_alias in (
-                r"(?i)(?<![\w])СП\s*1\s*\.\s*13\s*\.\s*132\s*\.\s*0?20(?!\d)",
-                r"(?i)(?<![\w])СП\s*1\s*\.\s*13\s*\.\s*130\s*\.\s*2020(?!\d)",
-            ):
-                _vce_global_summary_fixed = _vce_global_std_re.sub(
-                    _vce_std_alias, "СП 1.13130.2020", _vce_global_summary_fixed
-                )
-            if _vce_global_summary_fixed != str(global_summary_text or ""):
-                global_summary_text = _vce_global_summary_fixed
-                print("🧭 [ASR/OCR] Исправлено название норматива в global_summary по подтверждённому OCR.")
-        global_summary_text = _add_evidence_grounding_to_summary(global_summary_text, final_segments)
 
 # TEXT_LLM_POSTPROCESS_STAGE
         text_llm_result = None
@@ -5752,6 +5813,7 @@ async def analyze_video(
                         final_segments,
                         text_llm_max_tokens,
                         _ui_text_llm_progress_callback,
+                        recognition_languages,
                     )
                 text_llm_generation_diagnostics = dict(_vce_request_diagnostics(VCE_TEXT_LLM_GENERATION_DIAGNOSTICS))
                 text_llm_infer_time = time.time() - llm_started_at
@@ -5907,12 +5969,14 @@ async def analyze_video(
                 "enabled": enable_apple_ocr,
                 "inference_time": round(ocr_infer_time, 3),
             },
+            "recognition_languages": recognition_languages,
+            "recognition_language_policy": "ordered OCR and report languages; whole-file ASR with automatic language detection",
             "ffmpeg_ocr": {
                 "requested": enable_ffmpeg_ocr,
                 "available": ffmpeg_ocr_available,
                 "interval_seconds": ffmpeg_ocr_interval,
             "workers": ffmpeg_ocr_workers,
-            "backend": _vce_detect_ffmpeg_ocr_backend()[0],
+            "backend": _vce_detect_ffmpeg_ocr_backend(recognition_languages)[0],
                 "sample_count": len(ffmpeg_ocr_records),
                 "scene_eligible_sample_count": len(ffmpeg_scene_records),
                 "frame_times": _vce_ffmpeg_ocr_frame_times(ffmpeg_ocr_records),
@@ -6061,7 +6125,7 @@ async def analyze_video(
         traceback.print_exc()
         raise HTTPException(500, f"Internal server error: {str(e)}")
     finally:
-        VCE_REQUEST_DOMAIN_PROFILE.reset(_vce_domain_profile_token)
+        # Keep the source available until Whisper has finished reading it.
         _vce_pending_whisper_task = locals().get('_vce_whisper_task')
         if _vce_pending_whisper_task is not None:
             try:
@@ -6081,13 +6145,6 @@ async def analyze_video(
         if _vce_pf_thread is not None and _vce_pf_thread.is_alive():
             await asyncio.to_thread(_vce_pf_thread.join, 2.0)
         stuck_prefetch = _vce_pf_thread is not None and _vce_pf_thread.is_alive()
-        # VCE parallel ASR cleanup: do not delete the source while Whisper's worker reads it.
-        _vce_pending_whisper_task = locals().get("_vce_whisper_task")
-        if _vce_pending_whisper_task is not None:
-            try:
-                await _vce_pending_whisper_task
-            except Exception as _vce_whisper_cleanup_error:
-                print("⚠️ [Parallel Whisper] Worker завершился при очистке: " + str(_vce_whisper_cleanup_error)[:300])
         if cap is not None:
             try:
                 cap.release()
@@ -6106,4 +6163,4 @@ async def analyze_video(
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=PORT_SERVEUR)
+    uvicorn.run(app, host="127.0.0.1" if VCE_EMBEDDED_LOCAL else "0.0.0.0", port=PORT_SERVEUR)

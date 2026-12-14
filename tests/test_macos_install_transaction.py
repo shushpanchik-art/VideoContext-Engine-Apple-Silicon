@@ -40,6 +40,25 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+class EmbeddedUpdateTests(unittest.TestCase):
+    def test_legacy_activation_leaves_embedded_bundle_untouched(self):
+        activate = runpy.run_path(str(ROOT / "macos/installer.py"))["activate_locked"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = root / APP
+            (app / "Contents/Resources/runtime").mkdir(parents=True)
+            info = app / "Contents/Info.plist"
+            info.write_bytes(plistlib.dumps({"CFBundleIdentifier": "local.videocontext.engine.launcher"}))
+            before = info.read_bytes()
+            with patch.dict(activate.__globals__, {"APP": app}):
+                with patch("subprocess.run") as run:
+                    with self.assertRaisesRegex(ValueError, "автономным пакетом"):
+                        activate(root / "project", root / "staged", "update", root)
+                    run.assert_not_called()
+            self.assertEqual(info.read_bytes(), before)
+            self.assertTrue((app / "Contents/Resources/runtime").is_dir())
+
+
 class OverlayProvenanceTests(unittest.TestCase):
     OVERLAY = ".vce-language-overlay.tar.gz"
     STOP_RECIPE = "patches/patch_vce_stop_and_mps.py"

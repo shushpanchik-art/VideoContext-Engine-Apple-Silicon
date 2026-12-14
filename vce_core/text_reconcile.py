@@ -1,51 +1,12 @@
-"""Model-free report post-processing core for VideoContext Engine.
-
-This module is the complete text-reconciliation chain that the engine runs after
-the Text LLM returns JSON::
-
-    reconcile_text_llm_result(...)               # claims, evidence, dedup
-    _vce_canonicalize_confirmed_standard_names() # OCR-confirmed standard IDs
-    _finalize_analysis_payload()          # validate + repair + entity IDs
-
-It performs no I/O, imports no ML framework and never touches a model, so the
-whole chain can be imported by tests and tools. The engine delegates the Text
-LLM post-processing pipeline here and reuses a summary helper separately.
-
-Settings access is injected through ``configure_settings_reader`` so the engine's
-request-scoped ``setting()`` (with ContextVar domain-profile override) keeps
-working. Without a reader, per-call fallbacks apply.
-"""
+"""Model-free, source-grounded post-processing for the generic analysis report."""
 
 import re
 from typing import Any, Dict, List
-
-_SETTINGS_READER = None
-
-
-def configure_settings_reader(reader) -> None:
-    """Install the engine's ``setting(name, fallback)`` implementation."""
-    global _SETTINGS_READER
-    _SETTINGS_READER = reader
-
-
-def reset_settings_reader() -> None:
-    """Drop the injected reader; fallbacks apply again."""
-    global _SETTINGS_READER
-    _SETTINGS_READER = None
-
-
-def setting(name: str, fallback: Any) -> Any:
-    """Resolve one setting through the injected reader, else the fallback."""
-    reader = _SETTINGS_READER
-    if reader is None:
-        return fallback
-    return reader(name, fallback)
 
 
 def postprocess_text_llm_payload(payload, segments, original_summary=""):
     """Run the full deterministic post-processing chain in engine order."""
     parsed = reconcile_text_llm_result(payload, segments, original_summary)
-    parsed = _vce_canonicalize_confirmed_standard_names(parsed, segments)
     parsed = _finalize_analysis_payload(parsed, segments, original_summary)
     return parsed
 
@@ -74,7 +35,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     import difflib
     import math
 
-    nsrspec_profile = str(setting("domain_profile", "generic") or "generic").strip().lower() == "nsrspec"
 
     def _norm(value: Any) -> str:
         return re.sub(r"\W+", " ", str(value or "").casefold(), flags=re.UNICODE).strip()
@@ -128,8 +88,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             "коллизий": "коллиз", "коллизии": "коллиз", "атрибутивным": "атрибут", "атрибутам": "атрибут",
             "объектов": "объект", "объекта": "объект", "объект": "объект",
         }
-        if nsrspec_profile:
-            aliases.update({"пандусов": "пандус", "пандуса": "пандус", "пандусами": "пандус"})
         output = []
         for token in raw:
             if token in _STOP or len(token) < 2:
@@ -148,7 +106,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         r"провер|функц|продукт|поиск|стандарт|норматив|данн|интерфейс|api\\b|атрибут|классифик|требован",
         re.I,
     )
-    end_card_cues = re.compile(r"\bthe\s*end\b|\bend\s*card\b|конец\s+видео|финальн\w*\s+заставк|конец\s+ролика", re.I)
 
     source_by_id: Dict[int, Dict[str, Any]] = {}
     ordered_ids: List[int] = []
@@ -165,71 +122,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     if not ordered_ids:
         return payload
 
-    # Detect whether the final scene is an end card while the actual conclusion is spoken.
-    last_sid = ordered_ids[-1]
-    last_seg = source_by_id[last_sid]
-    last_sources = _field_sources(last_seg)
-    last_result_in_speech = bool(result_cues.search(last_sources["speech"]))
-    end_card_only = bool(end_card_cues.search(last_sources["ocr"] + " " + last_sources["visual"])) and not bool(
-        result_cues.search(last_sources["ocr"] + " " + last_sources["visual"])
-    )
-    spoken_result_end_card = nsrspec_profile and end_card_only and last_result_in_speech
-
-    has_buildchat_conflict = False
-    canonical_buildchat_ids: List[int] = []
-    if nsrspec_profile:
-        # OCR-backed canonicalization: only link the phonetic ASR variant to BuildChat when the
-        # evidence appears in temporally adjacent scenes (within 30 seconds), not merely somewhere in the video.
-        alias_variants = {"белчат", "белчата", "билдчат", "билдчата", "билд чат", "бел чат"}
-        buildchat_ocr_candidates: List[int] = []
-        spoken_alias_candidates: List[int] = []
-        for sid in ordered_ids:
-            src = _field_sources(source_by_id[sid])
-            if re.search(r"build\s*chat", src["ocr"], re.I):
-                buildchat_ocr_candidates.append(sid)
-            spoken_compact = _norm(src["speech"]).replace(" ", "")
-            if any(alias.replace(" ", "") in spoken_compact for alias in alias_variants):
-                spoken_alias_candidates.append(sid)
-        paired_ocr_ids = set()
-        paired_speech_ids = set()
-        for speech_sid in spoken_alias_candidates:
-            try:
-                speech_start = float(source_by_id[speech_sid].get("start", 0) or 0)
-            except (TypeError, ValueError):
-                speech_start = 0.0
-            for ocr_sid in buildchat_ocr_candidates:
-                try:
-                    ocr_start = float(source_by_id[ocr_sid].get("start", 0) or 0)
-                except (TypeError, ValueError):
-                    ocr_start = 0.0
-                speech_evidence = _field_sources(source_by_id[speech_sid])
-                ocr_evidence = _field_sources(source_by_id[ocr_sid])
-                shared_context = set(_tokens(speech_evidence["speech"])) & set(_tokens(ocr_evidence["ocr"] + " " + ocr_evidence["visual"]))
-                if abs(speech_start - ocr_start) <= 30.0 and shared_context:
-                    paired_speech_ids.add(speech_sid)
-                    paired_ocr_ids.add(ocr_sid)
-        buildchat_ocr_ids = sorted(paired_ocr_ids)
-        spoken_alias_ids = sorted(paired_speech_ids)
-        has_buildchat_conflict = bool(buildchat_ocr_ids and spoken_alias_ids)
-        canonical_buildchat_ids = sorted(set(buildchat_ocr_ids + spoken_alias_ids), key=lambda sid: (float(source_by_id[sid].get("start", 0) or 0), sid))
-
-    # Normalize only derived Text-LLM fields, and only when source evidence supports the correction.
-    all_ocr_text_for_normalization = " ".join(str(source_by_id[sid].get("ocr_text", "") or "") for sid in ordered_ids)
-    has_verified_sp_standard = nsrspec_profile and bool(re.search(r"\bСП\s*1\.13130\.2020\b", all_ocr_text_for_normalization, re.I))
-    def _normalize_derived_strings(value: Any) -> Any:
-        if isinstance(value, str):
-            if has_verified_sp_standard:
-                value = re.sub(r"(?i)\bСП\s*1\.13\.130\.2020\b", "СП 1.13130.2020", value)
-            if nsrspec_profile and has_buildchat_conflict:
-                value = re.sub(r"(?i)\b(?:белчат\s*/\s*белчата|белчат(?:а)?|билдчат(?:а)?|бел\s+чат|билд\s+чат)\b", "BuildChat", value)
-            return value
-        if isinstance(value, list):
-            return [_normalize_derived_strings(item) for item in value]
-        if isinstance(value, dict):
-            return {key: _normalize_derived_strings(item) for key, item in value.items()}
-        return value
-    payload = _normalize_derived_strings(payload)
-    original_summary = _normalize_derived_strings(str(original_summary or ""))
+    payload = dict(payload)
 
     # Scene enrichment: drop foreign/duplicate scene IDs, keep concise descriptions, add missing scenes.
     raw_enrichment = payload.get("scene_enrichment", [])
@@ -293,22 +186,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             if sid not in enrich_by_id:
                 enrich_by_id[sid] = _fallback_enrichment(sid)
 
-    # Distinguish spoken conclusions from what is literally shown on the last frame.
-    if spoken_result_end_card:
-        final_item = enrich_by_id.get(last_sid, _fallback_enrichment(last_sid))
-        final_item["topic"] = final_item.get("topic") or "Итог проверки"
-        quoted_speech = _compact(last_sources["speech"], 200).strip(" .;:")
-        final_item["improved_description"] = (
-            "На экране показана завершающая заставка «THE END»; итог о несоответствии сообщается в аудиодорожке: «"
-            + quoted_speech
-            + "». Конкретный нарушенный параметр на финальном экране не показан."
-        )
-        final_item["key_points"] = [
-            "В речи сообщается: «" + quoted_speech + "».",
-            "На экране показана только завершающая заставка «THE END».",
-        ]
-        enrich_by_id[last_sid] = final_item
-
     # Keep verbose multimodal dumps (OCR/transcript/frame labels) leak into improved_description.
     description_dump_markers = re.compile(r"\[Кадр\s*\d|Текст на экране\s*:|\bВизуально\s*:|\bРечь\s*:", re.I)
     for sid, item in enrich_by_id.items():
@@ -319,9 +196,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         src = _field_sources(seg)
         visual = re.sub(r"\[Кадр\s+[^\]]+\]\s*", "", src["visual"], flags=re.I).strip()
         speech = src["speech"]
-        if sid == last_sid and spoken_result_end_card:
-            desc = "На экране показана заставка; вывод о несоответствии произносится в аудио."
-        elif visual:
+        if visual:
             desc = _compact(visual, 340)
         elif speech and len(speech.split()) >= 8:
             desc = "Диктор говорит: " + _compact(speech, 220).rstrip(" .;:") + "."
@@ -405,8 +280,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
                 verified.append(kind)
         return verified
 
-    # Repair the specific mixed-source description: UI shows a collision dialog, voice describes slope checking.
-    # This is only a wording repair in derived analysis; raw segment fields remain unchanged.
     point_records = payload.get("key_points", []) if isinstance(payload.get("key_points"), list) else []
     clean_points: Dict[int, Dict[str, Any]] = {}
     other_points = []
@@ -425,9 +298,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         if not text_value:
             continue
 
-        # Make the final spoken finding explicitly attributable to speech, while representing the end card separately.
-        if sid == last_sid and spoken_result_end_card and result_cues.search(text_value):
-            text_value = "В речи сообщается, что объект не соответствует нормативу."
         text_key = _norm(text_value)
         claim_key = (sid, text_key, frozenset(_values(text_value)))
         if not text_key or claim_key in seen_by_scene:
@@ -488,9 +358,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         src = _field_sources(seg)
         enrich = enrich_by_id.get(sid, {})
         candidate = ""
-        if sid == last_sid and spoken_result_end_card:
-            candidate = "В речи сообщается, что объект не соответствует нормативу."
-        elif src["speech"] and result_cues.search(src["speech"]):
+        if src["speech"] and result_cues.search(src["speech"]):
             candidate = "В речи сообщается: «" + _compact(src["speech"], 170).strip(" .;:") + "»."
         elif src["speech"] and technical_cues.search(src["speech"]) and len(src["speech"]) <= 220:
             candidate = _compact(src["speech"].rstrip(" .;:—–"), 220)
@@ -547,7 +415,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         # a content-preserving duplicate is preferable to an unsupported paraphrase.
         accepted.append(point)
 
-    # BuildChat canonical entity and calibrated uncertainty for a paired speech/OCR name mismatch.
+    # Verify entity references against the source scenes.
     standard_name = re.compile(r"(?:\bГОСТ\b|\bСП\s*\d|\bSP\s*\d|\bСНиП\b|\bISO\s*\d|\bIEC\s*\d|\bEN\s*\d|\bASTM\b|\bANSI\b)", re.I)
     fixed_entities: Dict[str, Dict[str, Any]] = {}
     raw_entities = payload.get("entities", []) if isinstance(payload.get("entities"), list) else []
@@ -559,9 +427,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         compact_name = n.replace(" ", "")
         if re.fullmatch(r"(?:ai)?иипомощник|иипомощник|aиипомощник|aiиипомощник", compact_name, re.I):
             continue  # Generic UI label, not a named entity.
-        if nsrspec_profile and has_buildchat_conflict and compact_name in {"белчат", "белчата", "билдчат", "билдчата", "buildchat", "buildchatsoftware"}:
-            name = "BuildChat"
-            n = _norm(name)
         try:
             input_ids = entity.get("scene_ids", [])
             input_ids = input_ids if isinstance(input_ids, list) else []
@@ -573,34 +438,21 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             except (TypeError, ValueError): continue
             if sid not in source_by_id: continue
             src_blob = _norm(_source_text(source_by_id[sid]))
-            if n.replace(" ", "") in src_blob.replace(" ", "") or (
-                nsrspec_profile and has_buildchat_conflict and name == "BuildChat" and sid in canonical_buildchat_ids
-            ):
+            if n.replace(" ", "") in src_blob.replace(" ", ""):
                 if sid not in ids:
                     ids.append(sid)
-        if nsrspec_profile and has_buildchat_conflict and name == "BuildChat":
-            ids = sorted(set(ids + canonical_buildchat_ids), key=lambda sid: (float(source_by_id[sid].get("start", 0) or 0), sid))
         if not ids:
             for sid in ordered_ids:
                 blob = _norm(_source_text(source_by_id[sid])).replace(" ", "")
                 match = n.replace(" ", "") in blob
-                if nsrspec_profile and has_buildchat_conflict and name == "BuildChat" and sid in canonical_buildchat_ids:
-                    match = True
                 if match:
                     ids.append(sid)
         # No source-backed scene reference means this entity is not supported by the supplied evidence.
         if not ids:
             continue
         entity_type = str(entity.get("type", "other") or "other").strip().lower()[:80]
-        compact_name = n.replace(" ", "")
         if standard_name.search(name):
             entity_type = "standard"
-        elif nsrspec_profile and (compact_name == "кси" or "классификатор строительной информации" in n):
-            entity_type = "classification_system"
-        elif nsrspec_profile and compact_name in {"nanocad", "cadlib"}:
-            entity_type = "software"
-        elif nsrspec_profile and compact_name == "buildchat":
-            entity_type = "software"
         elif entity_type in {"regulatory document", "regulation document", "normative document", "нормативный документ"}:
             entity_type = "standard"
         key = _norm(name)
@@ -612,15 +464,6 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             if entity_type == "standard" or entity_type == "classification_system":
                 current["type"] = entity_type
 
-    if nsrspec_profile and has_buildchat_conflict:
-        key = _norm("BuildChat")
-        if key not in fixed_entities:
-            fixed_entities[key] = {"name": "BuildChat", "type": "software", "scene_ids": canonical_buildchat_ids}
-        else:
-            fixed_entities[key]["scene_ids"] = sorted(
-                set(fixed_entities[key]["scene_ids"] + canonical_buildchat_ids), key=lambda sid: (float(source_by_id[sid].get("start", 0) or 0), sid)
-            )[:30]
-            fixed_entities[key]["type"] = "software"
     payload["entities"] = list(fixed_entities.values())[:60]
 
     # Keep grounded source-quality notes and actual cross-source disagreements; drop speculative architecture inferences.
@@ -646,107 +489,12 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     clean_uncertainties = []
     for item in uncertainties:
         supported_conflict = bool(channel.search(item) and conflict.search(item))
-        # Replace any model-authored BuildChat/ASR notes with one canonical, source-grounded note below.
-        if nsrspec_profile and has_buildchat_conflict and re.search(r"build\s*chat|белчат|белчата|билдчат", item, re.I):
-            continue
-        # Model-generated KSI date notes often mislabel OCR as speech/transcript and duplicate the same issue.
-        if nsrspec_profile and re.search(r"\bКСИ\b|классификатор строительной информации", item, re.I) and re.search(r"20\d{2}|дата|верс|диапазон", item, re.I):
-            continue
         if weak_port_inference.search(item) and inference_words.search(item) and not supported_conflict:
-            continue
-        # A spoken conclusion alongside an end card is a source distinction already captured in the report, not an unresolved contradiction.
-        if spoken_result_end_card and end_card_cues.search(item) and result_cues.search(item):
-            continue
-        # Do not flag the standard number as truncated when the full number is present in any OCR source.
-        all_ocr_text = " ".join(str(source_by_id[sid].get("ocr_text", "") or "") for sid in ordered_ids)
-        if (
-            re.search(r"обрезан|усеч[её]н|неполный|truncated|cut off", item, re.I)
-            and re.search(r"СП\s*1\.13130\.2020", item, re.I)
-            and re.search(r"СП\s*1\.13130\.2020", all_ocr_text, re.I)
-        ):
             continue
         if quality_only.search(item) or supported_conflict:
             clean_uncertainties.append(item)
-    # A temporally linked, readable OCR product label resolves this transliteration mismatch.
-
-    # A displayed KSI date/version difference is a note, not proof of a contradiction.
-    ksi_labels = []
-    for sid in ordered_ids:
-        for match in re.finditer(r"КСИ\s*\(([^)]{4,80})\)", str(source_by_id[sid].get("ocr_text", "") or ""), re.I):
-            label = re.sub(r"\s+", " ", match.group(1)).strip().replace("–", "-").replace("—", "-")
-            if nsrspec_profile and label and label not in ksi_labels:
-                ksi_labels.append(label)
-    if nsrspec_profile and len(ksi_labels) >= 2 and any("2025" in x for x in ksi_labels) and any("2024" in x for x in ksi_labels):
-        clean_uncertainties.append(
-            "В разных кадрах отображаются подписи КСИ с разными датами: «"
-            + ksi_labels[0]
-            + "» и «"
-            + next(x for x in ksi_labels[1:] if ("2025" in x) != ("2025" in ksi_labels[0]))
-            + "». Это может отражать разные версии или диапазоны действия классификатора; "
-            + "по этим кадрам нельзя уверенно заключить, что данные противоречат друг другу."
-        )
     payload["uncertainties"] = list(dict.fromkeys(clean_uncertainties))[:20]
 
-    # Rebuild a near-duplicate summary from distinct source-backed stages and correctly label the ending.
-    enhanced = str(payload.get("executive_summary", "") or "").strip()
-    prior = str(original_summary or "").strip()
-    similarity = difflib.SequenceMatcher(None, _norm(enhanced), _norm(prior)).ratio() if enhanced and prior else 0.0
-    if nsrspec_profile and (similarity >= 0.78 or spoken_result_end_card):
-        points = sorted(clean_points.values(), key=lambda p: (float(source_by_id[p["scene_id"]].get("start", 0) or 0), p["scene_id"]))
-        useful = [p for p in points if p["scene_id"] != last_sid and technical_cues.search(p["text"]) and len(_tokens(p["text"])) >= 4]
-        selected = []
-        if useful:
-            selected.append(useful[0])
-            if len(useful) >= 3:
-                middle_target = float(source_by_id[ordered_ids[len(ordered_ids) // 2]].get("start", 0) or 0)
-                middle = min(
-                    (p for p in useful[1:] if p["scene_id"] != useful[-1]["scene_id"]),
-                    key=lambda p: abs(float(source_by_id[p["scene_id"]].get("start", 0) or 0) - middle_target),
-                    default=None,
-                )
-                if middle and middle["scene_id"] not in {x["scene_id"] for x in selected}:
-                    selected.append(middle)
-            if useful[-1]["scene_id"] not in {x["scene_id"] for x in selected}:
-                selected.append(useful[-1])
-        selected_text = [_compact(p["text"], 150).rstrip(".; ") for p in selected[:3]]
-        protected_starts = {"nsr", "cadlib", "nanocad", "buildchat", "bim", "xml", "сп", "гост", "снип", "iso", "iec", "ксі"}
-        for ix, fragment in enumerate(selected_text):
-            first_word = re.match(r"[^\W_]+", fragment, flags=re.UNICODE)
-            if fragment and first_word and first_word.group(0).casefold() not in protected_starts:
-                selected_text[ix] = fragment[0].lower() + fragment[1:]
-        if len(selected_text) >= 3:
-            summary = (
-                "В ролике показана последовательность этапов: "
-                + selected_text[0]
-                + "; далее — "
-                + selected_text[1]
-                + "; ближе к концу — "
-                + selected_text[2]
-                + "."
-            )
-        elif len(selected_text) == 2:
-            summary = "В ролике показана последовательность этапов: " + selected_text[0] + "; затем — " + selected_text[1] + "."
-        elif selected_text:
-            summary = "Ключевой этап видео: " + selected_text[0].rstrip(".; ") + "."
-        else:
-            topics = [_compact(t, 100) for t in _text_llm_normalize_list(payload.get("topics"), 3)]
-            summary = "Видео раскрывает темы: " + ", ".join(topics) + "." if topics else "Видео объединяет несколько связанных демонстрационных этапов."
-        if last_result_in_speech:
-            spoken = _compact(last_sources["speech"], 190).strip(" .;:")
-            summary += " В финальной речи сообщается: «" + spoken + "»."
-        elif points:
-            ending_point = next((p for p in reversed(points) if p["scene_id"] == last_sid), None)
-            if ending_point:
-                summary += " В финале: " + _compact(ending_point["text"], 140).rstrip(".; ") + "."
-        if spoken_result_end_card:
-            summary += " Финальный экран содержит только «THE END»; параметр нарушения визуально не указан."
-        summary_words = summary.split()
-        summary_max_words = max(1, int(setting("text_llm_summary_max_words", 90)))
-        if len(summary_words) > summary_max_words:
-            summary = " ".join(summary_words[:summary_max_words]).rstrip(" ,;:") + "…"
-        payload["executive_summary"] = summary
-
-    # Keep the validated extra claims in the same scene; the representative used
     # for the summary is not an implicit one-item limit for the full report.
     additional = []
     for point in other_points:
@@ -761,231 +509,39 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     for point in ordered:
         unique.setdefault((_norm(point["text"]), frozenset(_values(point["text"]))), point)
     payload["key_points"] = list(unique.values())
+    _append_ocr_observations(payload["key_points"], source_by_id, ordered_ids)
     return payload
 
-def _vce_canonicalize_confirmed_standard_names(payload, segments):
-    """Normalize the NSR-specific standard alias only under its opt-in profile."""
-    if str(setting("domain_profile", "generic") or "generic").strip().lower() != "nsrspec":
-        return payload
-    import re as _vce_re
-    if not isinstance(payload, dict):
-        payload = {}
-
-    _vce_segments = segments if isinstance(segments, list) else []
-    _vce_ocr_text = " ".join(
-        str(_vce_seg.get("ocr_text", "") or "")
-        for _vce_seg in _vce_segments
-        if isinstance(_vce_seg, dict)
-    )
-    _vce_canonical = "СП 1.13130.2020"
-    _vce_confirmed = bool(_vce_re.search(
-        r"(?i)(?<![\w])СП\s*1\.13130\.2020(?!\d)", _vce_ocr_text
-    ))
-    _vce_aliases = (
-        _vce_re.compile(r"(?i)(?<![\w])СП\s*1\s*\.\s*13\s*\.\s*132\s*\.\s*0?20(?!\d)"),
-        _vce_re.compile(r"(?i)(?<![\w])СП\s*1\s*\.\s*13\s*\.\s*130\s*\.\s*2020(?!\d)"),
-    )
-    _vce_raw_keys = {
-        "audio_transcript", "ocr_text", "visual_description", "original_summary",
-        "timestamp", "timestamps", "start", "end", "time", "timecode", "timecodes",
-    }
-    _vce_replacements = 0
-
-    def _vce_replace_tree(value):
-        nonlocal _vce_replacements
-        if isinstance(value, str):
-            if not _vce_confirmed:
-                return value
-            _vce_result = value
-            for _vce_pattern in _vce_aliases:
-                _vce_result, _vce_count = _vce_pattern.subn(_vce_canonical, _vce_result)
-                _vce_replacements += _vce_count
-            return _vce_result
-        if isinstance(value, list):
-            return [_vce_replace_tree(_vce_item) for _vce_item in value]
-        if isinstance(value, dict):
-            return {
-                _vce_key: (_vce_item if str(_vce_key).lower() in _vce_raw_keys else _vce_replace_tree(_vce_item))
-                for _vce_key, _vce_item in value.items()
-            }
-        return value
-
-    # `payload` is generated analytical JSON. Preserve raw evidence keys anywhere they occur.
-    if _vce_confirmed and isinstance(payload, dict):
-        payload.update(_vce_replace_tree(payload))
-
-    # Per-scene text_llm outputs are also derived fields and may be used to build scene_enrichment.
-    # Do not rewrite audio_transcript, ocr_text, visual_description, or times in the segment itself.
-    _vce_action_edits = 0
-    for _vce_seg in _vce_segments:
-        if not isinstance(_vce_seg, dict) or not isinstance(_vce_seg.get("text_llm"), dict):
-            continue
-        _vce_ocr = str(_vce_seg.get("ocr_text", "") or "")
-        if _vce_confirmed:
-            _vce_seg["text_llm"] = _vce_replace_tree(_vce_seg["text_llm"])
-        _vce_llm = _vce_seg["text_llm"]
-        _vce_has_create_control = bool(_vce_re.search(r"(?i)создать\s+калькулятор", _vce_ocr))
-        _vce_has_generate_control = bool(_vce_re.search(r"(?i)(?:генерация\s+калькуляторов|сгенерировать)", _vce_ocr))
-        _vce_has_completion = bool(
-            _vce_re.search(
-                r"(?i)(?:успешно\s+(?:создан|сгенерирован|завершен)|генерация\s+завершена|калькулятор\s+создан|калькуляторы\s+сгенерированы)", _vce_ocr
-            )
-        )
-        if _vce_has_completion:
-            continue
-        for _vce_field in ("improved_description", "topic"):
-            _vce_text = _vce_llm.get(_vce_field)
-            if not isinstance(_vce_text, str):
+def _append_ocr_observations(points, source_by_id, ordered_ids):
+    """Keep complete, structured OCR rows whose scopes can be lost in a paraphrase."""
+    field = re.compile(r'[^\W\d_]\s*["»”)]?\s*[:=]\s+[+−-]?\d+(?![\d:/-]|\.\d)')
+    scoped = re.compile(r'["«“][^"»”\n]{1,100}["»”]\s*[:=]\s+[+−-]?\d+\s*[.]?$')
+    existing = {(point["scene_id"], point["text"]) for point in points}
+    for sid in ordered_ids:
+        source = source_by_id[sid]
+        # Secondary OCR is still visible in the raw source; these excerpts
+        # come from the ordered primary OCR lines of this scene.
+        primary = str(source.get("ocr_text") or "").partition("[FFmpeg/Tesseract OCR]")[0]
+        added = []
+        for raw in primary.splitlines():
+            row = raw.strip()
+            if not row or len(row) > 240 or (sid, row) in existing:
                 continue
-            if _vce_has_generate_control and _vce_re.search(
-                r"(?i)(?:запуск\s+генерации|запущен\w*\s+процесс\s+генерации|сгенерирован\w*\s+калькулятор)", _vce_text
-            ):
-                _vce_llm[_vce_field] = "На экране показана функция «Генерация калькуляторов»; запуск и успешное завершение генерации не подтверждены кадрами."
-                _vce_action_edits += 1
-            elif _vce_has_create_control and _vce_re.search(r"(?i)создан\w*\s+калькулятор", _vce_text):
-                _vce_llm[_vce_field] = "На экране показана форма создания калькулятора; завершение создания не подтверждено кадрами."
-                _vce_action_edits += 1
-        _vce_points = _vce_llm.get("key_points")
-        if isinstance(_vce_points, list):
-            for _vce_i, _vce_point in enumerate(_vce_points):
-                if not isinstance(_vce_point, str):
-                    continue
-                if _vce_has_generate_control and _vce_re.search(
-                    r"(?i)(?:запуск\s+генерации|запущен\w*\s+процесс\s+генерации|сгенерирован\w*\s+калькулятор)", _vce_point
-                ):
-                    _vce_points[_vce_i] = (
-                        "На экране показана функция «Генерация калькуляторов»; запуск и успешное завершение генерации не подтверждены кадрами."
-                    )
-                    _vce_action_edits += 1
-                elif _vce_has_create_control and _vce_re.search(r"(?i)создан\w*\s+калькулятор", _vce_point):
-                    _vce_points[_vce_i] = "На экране показана форма создания калькулятора; завершение создания не подтверждено кадрами."
-                    _vce_action_edits += 1
-
-    # The LLM may place scene_enrichment directly in payload. Apply the same evidence rule there,
-    # using OCR matched by scene_id; all changes are limited to derived descriptions/key points.
-    _vce_ocr_by_scene = {}
-    for _vce_seg in _vce_segments:
-        if isinstance(_vce_seg, dict) and _vce_seg.get("scene_id") is not None:
-            _vce_ocr_by_scene[_vce_seg.get("scene_id")] = str(_vce_seg.get("ocr_text", "") or "")
-    def _vce_guard_scene_enrichment(_vce_list):
-        nonlocal _vce_action_edits
-        if not isinstance(_vce_list, list):
-            return
-        for _vce_scene in _vce_list:
-            if not isinstance(_vce_scene, dict):
+            fields = list(field.finditer(row))
+            if not fields or not (scoped.search(row) or (len(fields) > 1 and fields[-1].end() == len(row.rstrip(".")))):
                 continue
-            _vce_ocr = _vce_ocr_by_scene.get(_vce_scene.get("scene_id"), "")
-            _vce_create = bool(_vce_re.search(r"(?i)создать\s+калькулятор", _vce_ocr))
-            _vce_generate = bool(_vce_re.search(r"(?i)(?:генерация\s+калькуляторов|сгенерировать)", _vce_ocr))
-            _vce_done = bool(
-                _vce_re.search(
-                    r"(?i)(?:успешно\s+(?:создан|сгенерирован|завершен)|генерация\s+завершена|калькулятор\s+создан|калькуляторы\s+сгенерированы)", _vce_ocr
-                )
-            )
-            if _vce_done:
-                continue
-            for _vce_field in ("improved_description", "topic"):
-                _vce_text = _vce_scene.get(_vce_field)
-                if not isinstance(_vce_text, str):
-                    continue
-                if _vce_generate and _vce_re.search(r"(?i)(?:запуск\s+генерации|запущен\w*\s+процесс\s+генерации|сгенерирован\w*\s+калькулятор)", _vce_text):
-                    _vce_scene[_vce_field] = (
-                        "На экране показана функция «Генерация калькуляторов»; запуск и успешное завершение генерации не подтверждены кадрами."
-                    )
-                    _vce_action_edits += 1
-                elif _vce_create and _vce_re.search(r"(?i)создан\w*\s+калькулятор", _vce_text):
-                    _vce_scene[_vce_field] = "На экране показана форма создания калькулятора; завершение создания не подтверждено кадрами."
-                    _vce_action_edits += 1
-            _vce_points = _vce_scene.get("key_points")
-            if isinstance(_vce_points, list):
-                for _vce_i, _vce_point in enumerate(_vce_points):
-                    if not isinstance(_vce_point, str):
-                        continue
-                    if _vce_generate and _vce_re.search(
-                        r"(?i)(?:запуск\s+генерации|запущен\w*\s+процесс\s+генерации|сгенерирован\w*\s+калькулятор)", _vce_point
-                    ):
-                        _vce_points[_vce_i] = (
-                            "На экране показана функция «Генерация калькуляторов»; запуск и успешное завершение генерации не подтверждены кадрами."
-                        )
-                        _vce_action_edits += 1
-                    elif _vce_create and _vce_re.search(r"(?i)создан\w*\s+калькулятор", _vce_point):
-                        _vce_points[_vce_i] = "На экране показана форма создания калькулятора; завершение создания не подтверждено кадрами."
-                        _vce_action_edits += 1
-    if isinstance(payload, dict):
-        _vce_guard_scene_enrichment(payload.get("scene_enrichment"))
-    if _vce_replacements:
-        print(f"🧭 [ASR/OCR] Исправлено {_vce_replacements} вариантов на {_vce_canonical} по подтверждённому OCR.")
-    if _vce_action_edits:
-        print(f"🧭 [Evidence guard] Смягчено {_vce_action_edits} утверждений о действиях без подтверждения результата.")
-    return payload
+            added.append({
+                "scene_id": sid,
+                "time": format_text_llm_scene_timestamp(source.get("start", 0)),
+                "text": row,
+                "evidence": ["ocr"],
+            })
+            existing.add((sid, row))
+            if len(added) == 3:
+                break
+        points.extend(added)
+    points.sort(key=lambda point: (float(source_by_id[point["scene_id"]].get("start", 0) or 0), point["scene_id"]))
 
-def _add_evidence_grounding_to_summary(text, segments):
-    """Apply NSR-specific spoken-vs-screened-result wording only for the NSR profile."""
-    if str(setting("domain_profile", "generic") or "generic").strip().lower() != "nsrspec":
-        return text
-    import re as _report_re
-    if not isinstance(text, str) or not isinstance(segments, list):
-        return text
-    _report_audio = " ".join(
-        str(_report_seg.get("audio_transcript", "") or "")
-        for _report_seg in segments if isinstance(_report_seg, dict)
-    )
-    _report_ocr = " ".join(
-        str(_report_seg.get("ocr_text", "") or "")
-        for _report_seg in segments if isinstance(_report_seg, dict)
-    )
-    _report_speech_noncompliance = bool(_report_re.search(
-        r"(?i)(?:не\s+соответствует\s+(?:нормативу|требованиям)|несоответств\w*)", _report_audio
-    ))
-    _report_collision_ui = bool(_report_re.search(r"(?i)проверка\s+коллизий", _report_ocr))
-    _report_ocr_shows_result = bool(_report_re.search(
-        r"(?i)(?:не\s+соответствует\s+(?:нормативу|требованиям)|несоответств\w*\s+(?:выявлено|обнаружено)|"
-        r"результат\s+проверки\s*[:=]\s*(?:ошибка|не\s+соответствует)|"
-        r"итог\s+проверки\s*[:=]\s*(?:ошибка|не\s+соответствует))", _report_ocr
-    ))
-    if not (_report_speech_noncompliance and _report_collision_ui and not _report_ocr_shows_result):
-        return text
-
-    _report_replacement = (
-        "По словам диктора, проверка выявила несоответствие нормативу; "
-        "фактическое значение уклона и итог проверки визуально не подтверждены."
-    )
-    _report_result = text
-    _report_sentences = _report_re.split(r"(?<=[.!?])\s+", _report_result)
-    _report_new_sentences = []
-    _report_changed = False
-    for _report_sentence in _report_sentences:
-        _report_has_noncompliance = bool(_report_re.search(
-            r"(?i)(?:уклон\s+пандус\w*|пандус\w*[^.!?]{0,70}уклон)[^.!?]{0,140}не\s+соответствует\s+нормативу", _report_sentence
-        ))
-        _report_is_visual_assertion = bool(_report_re.search(
-            r"(?i)(?:в\s+(?:3d[- ]?)?модел\w*|модель\s+показала|визуально\s+выявлено|"
-            r"проверка\s+выявила|выявлено,?\s+что|обнаружено,?\s+что|установлено,?\s+что)", _report_sentence
-        ))
-        _report_already_attributed = bool(_report_re.search(
-            r"(?i)(?:по\s+словам\s+диктора|в\s+речи\s+сообщается|аудиодорожк\w*)", _report_sentence
-        ))
-        if _report_has_noncompliance and _report_is_visual_assertion and not _report_already_attributed:
-            _report_new_sentences.append(_report_replacement)
-            _report_changed = True
-        else:
-            _report_new_sentences.append(_report_sentence)
-    if _report_changed:
-        return " ".join(_report_new_sentences)
-
-    # Fallback for a brief global summary whose overconfident model-result sentence does not name the model.
-    _report_overclaim = _report_re.search(
-        r"(?i)(?:выявлено|обнаружено|установлено)[^.!?]{0,120}уклон\s+пандус\w*[^.!?]{0,80}не\s+соответствует\s+нормативу", _report_result
-    )
-    if _report_overclaim and not _report_re.search(r"(?i)визуально\s+не\s+подтвержден", _report_result):
-        _report_start = _report_result.rfind(".", 0, _report_overclaim.start()) + 1
-        _report_end = _report_result.find(".", _report_overclaim.end())
-        if _report_end < 0:
-            _report_end = len(_report_result)
-        _report_result = (
-            _report_result[:_report_start] + " " + _report_replacement + _report_result[_report_end + (1 if _report_end < len(_report_result) else 0) :]
-        )
-    return _report_result
 
 def _report_entity_name_pattern(name):
     """Build a case-insensitive OCR literal matcher while allowing line-wrap whitespace."""
@@ -1023,7 +579,7 @@ def _link_entities_to_source_scenes(payload, segments):
                     if _report_id not in _report_current:
                         _report_current.append(_report_id)
         _report_added = []
-        # Avoid broad, noisy associations for very short acronyms such as "КСИ".
+        # Avoid broad OCR associations for short acronyms.
         if len(str(_report_name).strip()) >= 4:
             for _report_seg in segments:
                 if not isinstance(_report_seg, dict):
@@ -1042,7 +598,6 @@ def _link_entities_to_source_scenes(payload, segments):
 
 def _validate_analysis_payload(payload, segments, global_summary=""):
     """Validate the derived analysis JSON contract; warn rather than abort a video run."""
-    import re as _report_re
     _report_issues = []
     if not isinstance(payload, dict):
         print("⚠️ [JSON integrity V4] enhanced_analysis — ожидался JSON-объект.")
@@ -1079,39 +634,6 @@ def _validate_analysis_payload(payload, segments, global_summary=""):
                 _report_id = _report_item.get("scene_id")
                 if _report_id is not None and _report_id not in _report_valid_ids:
                     _report_issues.append(f"{_report_key}[{_report_idx}] ссылается на неизвестную сцену {_report_id!r}")
-    _report_ocr = " ".join(str(_report_seg.get("ocr_text", "") or "") for _report_seg in segments if isinstance(_report_seg, dict))
-    _report_is_nsrspec = str(setting("domain_profile", "generic") or "generic").strip().lower() == "nsrspec"
-    _report_has_canonical_sp = _report_is_nsrspec and bool(_report_re.search(r"(?i)(?<![\w])СП\s*1\.13130\.2020(?!\d)", _report_ocr))
-    if _report_has_canonical_sp:
-        _report_alias = _report_re.compile(r"(?i)(?<![\w])СП\s*1\s*\.\s*13\s*\.\s*132\s*\.\s*0?20(?!\d)")
-        if _report_alias.search(str(global_summary or "")):
-            _report_issues.append("неисправленный вариант номера СП остался в global_summary")
-    _report_known_keys = {
-        "audio_transcript",
-        "ocr_text",
-        "visual_description",
-        "original_summary",
-        "start",
-        "end",
-        "time",
-        "timestamp",
-        "timestamps",
-        "timecode",
-        "timecodes",
-    }
-
-    def _report_scan_alias(value, path="enhanced_analysis"):
-        if isinstance(value, dict):
-            for _report_key, _report_child in value.items():
-                if str(_report_key).lower() in _report_known_keys:
-                    continue
-                _report_scan_alias(_report_child, f"{path}.{_report_key}")
-        elif isinstance(value, list):
-            for _report_i, _report_child in enumerate(value):
-                _report_scan_alias(_report_child, f"{path}[{_report_i}]")
-        elif isinstance(value, str) and _report_has_canonical_sp and _report_re.search(r"(?i)(?<![\w])СП\s*1\s*\.\s*13\s*\.\s*132\s*\.\s*0?20(?!\d)", value):
-            _report_issues.append(f"неисправленный вариант номера СП в {path}")
-    _report_scan_alias(payload)
     _report_scenes = len(_report_valid_ids)
     if _report_issues:
         print("⚠️ [JSON integrity V4] Проверка аналитического JSON нашла замечания:")
@@ -1125,11 +647,6 @@ def _finalize_analysis_payload(payload, segments, global_summary=""):
     """Apply evidence-grounded consistency repairs, then validate the derived analysis payload."""
     if not isinstance(payload, dict):
         return payload
-    if isinstance(payload.get("executive_summary"), str):
-        _report_new = _add_evidence_grounding_to_summary(payload["executive_summary"], segments)
-        if _report_new != payload["executive_summary"]:
-            payload["executive_summary"] = _report_new
-            print("🧭 [Summary integrity V4] Executive summary reconciled with audio/OCR evidence.")
     _report_entity_changes = _link_entities_to_source_scenes(payload, segments)
     if _report_entity_changes:
         print(f"🧭 [JSON integrity V4] Обновлены связи сущностей со сценами: {_report_entity_changes} сущностей.")

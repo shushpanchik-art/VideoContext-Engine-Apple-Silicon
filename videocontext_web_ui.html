@@ -124,6 +124,29 @@ button#stop:disabled { color:#4b4217 !important; }
   <!-- VCE_LOCAL_SERVER_SHUTDOWN_BUTTON_V1 -->
 
 <label><input id="cfg-apple-ocr" type="checkbox" checked> Apple Vision OCR</label>
+<!-- VCE_RECOGNITION_LANGUAGES_V1 -->
+<div class="setting-checks" id="cfg-recognition-languages" style="grid-column:1 / -1">
+  <strong style="grid-column:1 / -1">Языки распознавания (можно выбрать несколько)</strong>
+  <label><input type="checkbox" value="ru" data-recognition-language="ru" checked> Русский <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="en" data-recognition-language="en" checked> English <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="pt" data-recognition-language="pt"> Português <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="es" data-recognition-language="es"> Español <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="fr" data-recognition-language="fr"> Français <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="de" data-recognition-language="de"> Deutsch <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="it" data-recognition-language="it"> Italiano <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="nl" data-recognition-language="nl"> Nederlands <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="pl" data-recognition-language="pl"> Polski <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="tr" data-recognition-language="tr"> Türkçe <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="uk" data-recognition-language="uk"> Українська <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="zh" data-recognition-language="zh"> 中文（简体） <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="ja" data-recognition-language="ja"> 日本語 <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="ko" data-recognition-language="ko"> 한국어 <small class="recognition-meta"></small></label>
+  <label><input type="checkbox" value="ar" data-recognition-language="ar"> العربية <small class="recognition-meta"></small></label>
+  <label class="setting" style="grid-column:1 / -1">Язык описаний и итогового конспекта
+    <select id="cfg-report-language" aria-describedby="recognition-languages-hint"></select>
+  </label>
+  <span class="hint" id="recognition-languages-hint" style="grid-column:1 / -1">Выбранные языки используются для OCR при наличии установленных языковых данных. Whisper определяет язык речи автоматически.</span>
+</div>
       <label><input id="cfg-ffmpeg-ocr" type="checkbox"> Дополнительный OCR через FFmpeg/Tesseract (экспериментально)</label>
       <label class="setting">Интервал FFmpeg OCR (сек)
         <input id="cfg-ffmpeg-ocr-interval" type="number" min="1" max="60" step="1" value="5">
@@ -142,7 +165,7 @@ button#stop:disabled { color:#4b4217 !important; }
       <label><input id="cfg-word-timestamps" type="checkbox" checked> Метки времени отдельных слов</label>
       <label><input id="cfg-text-llm-enabled" type="checkbox" checked> Улучшенная структура и смысловой анализ (Qwen3.5-9B)</label>
     </div>
-    <div class="actions"><button id="save-settings" class="primary" type="button">Сохранить настройки</button><button id="reload-settings" type="button">Загрузить сохранённые</button><span id="settings-status" class="hint" role="status"></span></div>
+    <div class="actions"><button id="save-settings" class="primary" type="button" disabled>Сохранить настройки</button><button id="reload-settings" type="button">Загрузить сохранённые</button><span id="settings-status" class="hint" role="status"></span></div>
   </section>
 </details>
   <section class="panel">
@@ -188,6 +211,34 @@ button#stop:disabled { color:#4b4217 !important; }
   const settingsPill = document.getElementById('settings-pill');
   const settingsStatus = document.getElementById('settings-status');
   const saveSettingsButton = document.getElementById('save-settings');
+  const reloadSettingsButton = document.getElementById('reload-settings');
+  const reportLanguage = document.getElementById('cfg-report-language');
+  const languageInputs = [...document.querySelectorAll('#cfg-recognition-languages input[data-recognition-language]')];
+  const languageLabels = new Map(languageInputs.map(input => [input.value, input.parentElement.textContent.trim()]));
+  let recognitionLanguages = [];
+  let settingsReady = false;
+
+  function syncRecognitionLanguages() {
+    const checked = languageInputs.filter(input => input.checked).map(input => input.value);
+    recognitionLanguages = recognitionLanguages.filter(language => checked.includes(language));
+    recognitionLanguages.push(...checked.filter(language => !recognitionLanguages.includes(language)));
+
+    reportLanguage.replaceChildren(...recognitionLanguages.map(language => {
+      const option = document.createElement('option');
+      option.value = language;
+      option.textContent = languageLabels.get(language);
+      return option;
+    }));
+    reportLanguage.disabled = recognitionLanguages.length < 2;
+  }
+
+  for (const input of languageInputs) input.addEventListener('change', syncRecognitionLanguages);
+  reportLanguage.addEventListener('change', () => {
+    const primary = reportLanguage.value;
+    recognitionLanguages = [primary, ...recognitionLanguages.filter(language => language !== primary)];
+    syncRecognitionLanguages();
+  });
+
   const readSettings = () => ({
     enable_stage_timing: document.getElementById('cfg-stage-timing').checked,
     enable_adaptive_keyframes: document.getElementById('cfg-adaptive-keyframes').checked,
@@ -226,7 +277,8 @@ button#stop:disabled { color:#4b4217 !important; }
     word_timestamps: document.getElementById('cfg-word-timestamps').checked,
     text_llm_enabled: document.getElementById('cfg-text-llm-enabled').checked,
     text_llm_model: document.getElementById('cfg-text-llm-model').value,
-    text_llm_max_tokens: Number(document.getElementById('cfg-text-llm-max-tokens').value)
+    text_llm_max_tokens: Number(document.getElementById('cfg-text-llm-max-tokens').value),
+    recognition_languages: [...recognitionLanguages]
   });
   function fillSettings(s) {
     const fields = {
@@ -254,14 +306,42 @@ button#stop:disabled { color:#4b4217 !important; }
       'cfg-audio-features':'enable_audio_features','cfg-summary':'generate_summary','cfg-txt':'generate_txt',
       'cfg-json':'generate_json','cfg-word-timestamps':'word_timestamps','cfg-text-llm-enabled':'text_llm_enabled'};
     for (const [id,key] of Object.entries(checks)) if (s[key] !== undefined) document.getElementById(id).checked = Boolean(s[key]);
+    fillRecognitionLanguageChecks(s);
   }
+
+  function fillRecognitionLanguageChecks(s) {
+    const legacy = Array.isArray(s.apple_ocr_languages) ? s.apple_ocr_languages : [];
+    const legacyMap = {"ru-RU":"ru", "en-US":"en", "pt-BR":"pt", "es-ES":"es", "fr-FR":"fr", "de-DE":"de", "it-IT":"it", "nl-NL":"nl", "pl-PL":"pl", "tr-TR":"tr", "uk-UA":"uk", "zh-Hans":"zh", "ja-JP":"ja", "ko-KR":"ko", "ar-SA":"ar"};
+    recognitionLanguages = Array.isArray(s.recognition_languages) ? [...new Set(s.recognition_languages)] : legacy.map(x => legacyMap[x]).filter(Boolean);
+    for (const input of languageInputs) input.checked = recognitionLanguages.includes(input.value);
+    syncRecognitionLanguages();
+    const statuses = new Map((s.recognition_language_options || []).map(item => [item.code, item]));
+    languageInputs.forEach(el => {
+      const item = statuses.get(el.value);
+      const meta = el.parentElement.querySelector('.recognition-meta');
+      if (!meta || !item) return;
+      const available = [];
+      if (item.whisper) available.push('ASR');
+      if (item.vision) available.push('Vision');
+      if (item.tesseract) available.push('Tesseract');
+      meta.textContent = available.length ? '· ' + available.join(' / ') : '· нет локального распознавателя';
+      meta.title = 'Доступность установленных backend: ' + (available.join(', ') || 'нет');
+    });
+  }
+
   async function loadSettings() {
+    settingsReady = false;
+    saveSettingsButton.disabled = true;
+    reloadSettingsButton.disabled = true;
+    refresh();
     settingsPill.textContent = 'Загрузка…'; settingsPill.className = 'pill'; settingsStatus.textContent = '';
     try {
       const res = await fetch('/api/v1/ui-settings', {cache:'no-store'});
       const body = await res.json();
       if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
-      fillSettings(body); settingsPill.textContent = 'Сохранённые настройки';
+      fillSettings(body);
+      settingsReady = true;
+      settingsPill.textContent = 'Сохранённые настройки';
       const ffmpegStatus = document.getElementById('ffmpeg-ocr-status');
       if (ffmpegStatus) {
         ffmpegStatus.textContent = body.ffmpeg_ocr_available
@@ -269,19 +349,31 @@ button#stop:disabled { color:#4b4217 !important; }
           : `FFmpeg OCR недоступен: ${body.ffmpeg_ocr_reason || 'проверь FFmpeg и Tesseract'}`;
       }
     } catch (err) { settingsPill.textContent = 'Ошибка'; settingsPill.className = 'pill bad'; settingsStatus.textContent = `Не удалось загрузить: ${err.message}`; }
+    finally {
+      saveSettingsButton.disabled = !settingsReady;
+      reloadSettingsButton.disabled = false;
+      refresh();
+    }
   }
   saveSettingsButton.addEventListener('click', async () => {
-    saveSettingsButton.disabled = true; settingsStatus.textContent = 'Сохранение…';
+    if (!settingsReady || saveSettingsButton.disabled) return;
+    saveSettingsButton.disabled = true;
+    reloadSettingsButton.disabled = true;
+    settingsStatus.textContent = 'Сохранение…';
     try {
-      const res = await fetch('/api/v1/ui-settings', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readSettings())});
+      const config = readSettings();
+      if (!config.recognition_languages.length) throw new Error('Выберите хотя бы один язык распознавания.');
+      const res = await fetch('/api/v1/ui-settings', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(config)});
       const body = await res.json();
       if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
       settingsPill.textContent = 'Сохранено'; settingsPill.className = 'pill saved'; settingsStatus.textContent = 'Настройки записаны в videocontext_settings.json.';
     } catch (err) { settingsPill.textContent = 'Ошибка'; settingsPill.className = 'pill bad'; settingsStatus.textContent = `Не удалось сохранить: ${err.message}`; }
-    finally { saveSettingsButton.disabled = false; }
+    finally {
+      saveSettingsButton.disabled = false;
+      reloadSettingsButton.disabled = false;
+    }
   });
-  document.getElementById('reload-settings').addEventListener('click', loadSettings);
-  loadSettings();
+  reloadSettingsButton.addEventListener('click', loadSettings);
   const queue = [];
   let nextId = 1;
   let busy = false;
@@ -295,7 +387,7 @@ button#stop:disabled { color:#4b4217 !important; }
     choose.hidden = total > 0;
     add.hidden = total === 0;
     empty.style.display = total === 0 ? 'block' : 'none';
-    start.disabled = busy || !queue.some(x => x.state === 'queued');
+    start.disabled = !settingsReady || busy || !queue.some(x => x.state === 'queued');
     choose.disabled = busy; add.disabled = busy;
     addUrlsButton.disabled = busy; urlInput.disabled = busy;
     stop.hidden = !busy; stop.disabled = !busy || stopRequested;
@@ -506,6 +598,7 @@ button#stop:disabled { color:#4b4217 !important; }
       // Per-request settings make saved values effective immediately in this Web UI.
       const cfg = readSettings();
       for (const [key, value] of Object.entries(cfg)) form.append(key, String(value));
+      form.append('recognition_languages_json', JSON.stringify(cfg.recognition_languages));
       form.append('skip_audio', String(cfg.analysis_mode === 'ocr_only'));
       form.append('skip_visual', String(cfg.analysis_mode !== 'full'));
       if (!entry.localToken && entry.url) {
@@ -561,13 +654,27 @@ button#stop:disabled { color:#4b4217 !important; }
         else if (cfg.generate_txt) missing.push('TXT');
         if (data.json_filename && data.json_download_id) saved.push('JSON');
         else if (cfg.generate_json) missing.push('JSON');
-        const stageFailed = [data.text_llm?.status, data.meta?.timings?.text_llm?.status].includes('failed');
-        const notes = [];
-        if (stageFailed) notes.push('смысловая постобработка не выполнена');
+        const partialReasons = [];
+        if ([data.text_llm?.status, data.meta?.timings?.text_llm?.status].includes('failed')) {
+          partialReasons.push('смысловая постобработка не выполнена');
+        }
+        const actual = data.meta?.params;
+        if (actual?.analysis_mode === 'audio_only_fallback') {
+          partialReasons.push('обработано только аудио');
+        } else if (cfg.analysis_mode === 'full' && actual?.run_vlm === false) {
+          partialReasons.push('запрошенный визуальный анализ VLM не выполнен полностью');
+        }
+        if (cfg.analysis_mode !== 'ocr_only' && actual?.audio_auto_skipped === true) {
+          partialReasons.push('аудиораспознавание пропущено');
+        }
+        if (cfg.enable_ffmpeg_ocr && data.meta?.timings?.ffmpeg_ocr?.available === false) {
+          partialReasons.push('FFmpeg/Tesseract OCR недоступен');
+        }
+        const notes = [...partialReasons];
         if (saved.length) notes.push(`Сохранено: ${saved.join(', ')}${data.output_directory ? ' · ' + data.output_directory : ''}`);
         if (missing.length) notes.push(`Не получено: ${missing.join(', ')}`);
         if (!saved.length && !missing.length) notes.push('Сохранение файлов отключено');
-        const partial = stageFailed || missing.length > 0;
+        const partial = partialReasons.length > 0 || missing.length > 0;
         setState(entry, partial ? 'partial' : 'done', `${partial ? 'Частичный результат' : 'Анализ завершён'}. ${notes.join('. ')}.`);
         resolve();
       };
@@ -595,7 +702,7 @@ button#stop:disabled { color:#4b4217 !important; }
   });
 
   start.addEventListener('click', async () => {
-    if (busy) return;
+    if (!settingsReady || busy) return;
     const pending = queue.filter(x => x.state === 'queued');
     if (!pending.length) return;
     busy = true; stopRequested = false; currentEntry = null; setAlert(''); refresh();
@@ -619,7 +726,7 @@ button#stop:disabled { color:#4b4217 !important; }
     if (wasStopped) setAlert('Распознавание остановлено. Оставшиеся видео не запускались. Уже сохранённые результаты не удалены.');
     else if (errors) setAlert(`Очередь завершена. С ошибкой: ${errors}. Эти файлы можно удалить и выбрать повторно.`);
   });
-  refresh();
+  loadSettings();
 })();
 
   // VCE_LOCAL_SERVER_SHUTDOWN_BUTTON_HANDLER_V1

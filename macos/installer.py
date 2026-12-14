@@ -185,7 +185,7 @@ def probe_direct_project(project, scratch, timing):
             source = project / name
         if source.exists():
             shutil.copy2(source, view / name)
-    for name in (".venv", "vce_core", "domain_profiles"):
+    for name in (".venv", "vce_core"):
         (view / name).symlink_to(project / name)
     env = os.environ.copy()
     if (scratch / timing.name).exists():
@@ -317,10 +317,14 @@ def activate_locked(project, signed, mode, scratch):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             previous = signal.signal(sig, interrupt)
             scope.callback(signal.signal, sig, previous)
-        if APP.is_symlink() or (APP.exists() and
-                plistlib.loads((APP / "Contents/Info.plist").read_bytes()).get("CFBundleIdentifier")
-                != "local.videocontext.engine.launcher"):
+        if APP.is_symlink():
             raise ValueError(f"Неизвестное приложение: {APP}")
+        if APP.exists():
+            info = plistlib.loads((APP / "Contents/Info.plist").read_bytes())
+            if info.get("CFBundleIdentifier") != "local.videocontext.engine.launcher":
+                raise ValueError(f"Неизвестное приложение: {APP}")
+            if (APP / "Contents/Resources/runtime").is_dir():
+                raise ValueError("Установлен автономный VCE. Обновите его автономным пакетом.")
         subprocess.run([project / ".venv/bin/python", project / "patches/patch_vce_stop_and_mps.py",
                         "--stage", scratch], check=True)
         check()

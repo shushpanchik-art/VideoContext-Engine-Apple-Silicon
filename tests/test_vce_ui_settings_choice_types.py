@@ -15,12 +15,14 @@ class HTTPException(Exception):
         self.status_code, self.detail = status_code, detail
 
 
-def route(tmp):
+def route(tmp, config_path=None):
     tree = ast.parse(SOURCE.read_text())
     fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "save_ui_settings")
     fn.decorator_list.clear()
     ns = dict(Path=Path, Dict=Dict, Any=Any, json=json, HTTPException=HTTPException,
-              __file__=str(tmp / "engine.py"), VCE_RUNTIME_PROFILES={"baseline"},
+              __file__=str(tmp / "engine.py"),
+              SETTINGS_FILE=config_path if config_path is not None else tmp / "videocontext_settings.json",
+              VCE_RUNTIME_PROFILES={"baseline"},
               VCE_INFERENCE_BACKEND_MLX="mlx", VCE_INFERENCE_BACKEND_LLAMA_CPP="llama_cpp",
               VCE_RUNTIME_PROFILE_MLX_PARALLEL="mlx_parallel", DEFAULT_VLM_MODEL_GGUF="vlm.gguf",
               DEFAULT_MMPROJ_GGUF="mmproj.gguf", DEFAULT_TEXT_LLM_MODEL_GGUF="text.gguf",
@@ -30,6 +32,18 @@ def route(tmp):
 
 
 class UISettingsChoiceTypes(unittest.TestCase):
+    def test_save_uses_application_settings_instead_of_legacy_path(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            legacy = tmp / "videocontext_settings.json"
+            legacy.write_bytes(b'{"keep": "legacy"}\n')
+            selected = tmp / "settings.json"
+            selected.write_text('{"keep": "application"}')
+            result = asyncio.run(route(tmp, selected)({"whisper_model": "large"}))
+            self.assertTrue(result["ok"])
+            self.assertEqual(json.loads(selected.read_text()), {"keep": "application", "whisper_model": "large"})
+            self.assertEqual(legacy.read_bytes(), b'{"keep": "legacy"}\n')
+
     def test_unhashable_choice_rejected_without_config_write(self):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)

@@ -1,6 +1,33 @@
 #!/bin/bash
 set -u
+SCRIPT_DIR="$(cd "$(/usr/bin/dirname "$0")" && pwd -P)" || exit 78
+BUNDLED_ENGINE="$SCRIPT_DIR/Engine"
 PROJECT_PATH_FILE="$HOME/Library/Application Support/VideoContext Engine/project_path"
+if [[ -e "$SCRIPT_DIR/embedded_runtime.py" || -d "$SCRIPT_DIR/runtime" || -d "$BUNDLED_ENGINE" ]]; then
+  set -e
+  umask 077
+  for binary in runtime/bin/python3.11 media/ffmpeg media/ffprobe; do
+    [[ -x "$SCRIPT_DIR/$binary" ]] || { echo "Missing $binary" >&2; exit 78; }
+  done
+  [[ -f "$SCRIPT_DIR/embedded_runtime.py" && -f "$BUNDLED_ENGINE/VideoContextEngine_v3.19.py" ]] || exit 78
+  if [[ "${1:-}" == "--resolve-project" ]]; then printf '%s\n' "$BUNDLED_ENGINE"; exit 0; fi
+  export VCE_SETTINGS_FILE="$HOME/Library/Application Support/VideoContext Engine/settings.json"
+  unset VCE_LEGACY_SETTINGS_FILE
+  if [[ ! -e "$VCE_SETTINGS_FILE" && -f "$PROJECT_PATH_FILE" ]]; then
+    IFS= read -r old < "$PROJECT_PATH_FILE" || [[ -n "$old" ]] || exit 78
+    [[ "$old" = /* ]] || exit 78
+    export VCE_LEGACY_SETTINGS_FILE="$old/videocontext_settings.json"
+  fi
+  export PATH="$SCRIPT_DIR/media:/usr/bin:/bin:/usr/sbin:/sbin"
+  export PYTORCH_ENABLE_MPS_FALLBACK=1
+  export NUMBA_CACHE_DIR="$HOME/Library/Caches/VideoContext Engine/numba"
+  cache="$HOME/Library/Caches/VideoContext Engine"
+  export TMPDIR="$cache/Temporary"
+  mkdir -p "$NUMBA_CACHE_DIR" "$TMPDIR"
+  cd -P "$TMPDIR"
+  [[ "$PWD" == "$TMPDIR" && -O "$PWD" ]] || exit 78
+  exec "$SCRIPT_DIR/runtime/bin/python3.11" -I -S -B -u "$SCRIPT_DIR/embedded_runtime.py"
+fi
 if [[ -n "${VCE_PROJECT_DIR:-}" ]]; then
   PROJECT_DIR="$VCE_PROJECT_DIR"
 elif [[ -f "$PROJECT_PATH_FILE" ]]; then
@@ -11,6 +38,10 @@ elif [[ -f "$HOME/Downloads/VideoContext-Engine/VideoContextEngine_v3.19.py" ]];
   PROJECT_DIR="$HOME/Downloads/VideoContext-Engine"
 else
   PROJECT_DIR="$HOME/VideoContext-Engine"
+fi
+if [[ "${1:-}" == "--resolve-project" ]]; then
+  printf '%s\n' "$PROJECT_DIR"
+  exit 0
 fi
 ENGINE="$PROJECT_DIR/VideoContextEngine_v3.19.py"
 PYTHON="$PROJECT_DIR/.venv/bin/python"
@@ -34,7 +65,7 @@ if [[ ! -f "$ENGINE" ]]; then
 fi
 
 cd "$PROJECT_DIR" || exit 1
-source .venv/bin/activate
+source "$PROJECT_DIR/.venv/bin/activate"
 
 # VCE_HOMEBREW_GUI_PATH_V1
 # LaunchServices does not load interactive shell profiles, so GUI-launched apps
@@ -64,9 +95,3 @@ echo " Остановка сервера: Ctrl+C"
 echo "============================================"
 # VCE_MANAGED_ENGINE_PROCESS_LIFECYCLE_V1
 exec "$PYTHON" "$ENGINE"
-RESULT=$?
-echo
-echo "Сервер завершился с кодом: $RESULT"
-echo "Это окно можно закрыть. Нажми Enter."
-read -r || true
-exit "$RESULT"

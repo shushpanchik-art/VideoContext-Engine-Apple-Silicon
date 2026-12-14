@@ -32,14 +32,6 @@ SETTINGS = {
 }
 
 
-def _reader(profile):
-    def read(name, fallback):
-        if name == "domain_profile":
-            return profile
-        return SETTINGS.get(name, fallback)
-    return read
-
-
 def _load(name):
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
@@ -51,17 +43,14 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.segments = _load("segments.json")
         self.payload = _load("llm_payload.json")
 
-    def tearDown(self):
-        core.reset_settings_reader()
 
-    def _run(self, profile):
-        core.configure_settings_reader(_reader(profile))
+    def _run(self):
         return core.postprocess_text_llm_payload(
             copy.deepcopy(self.payload), copy.deepcopy(self.segments), ""
         )
 
     def test_generic_profile_matches_frozen_golden_output(self):
-        result = self._run("generic")
+        result = self._run()
         expected = _load("expected_generic.json")
         self.assertEqual(
             json.dumps(result, ensure_ascii=False, sort_keys=True),
@@ -69,25 +58,17 @@ class TextCoreGoldenTests(unittest.TestCase):
             "generic post-processing output drifted from the frozen golden file",
         )
 
-    def test_nsrspec_profile_matches_frozen_golden_output(self):
-        result = self._run("nsrspec")
-        expected = _load("expected_nsrspec.json")
-        self.assertEqual(
-            json.dumps(result, ensure_ascii=False, sort_keys=True),
-            json.dumps(expected, ensure_ascii=False, sort_keys=True),
-            "nsrspec post-processing output drifted from the frozen golden file",
-        )
 
     # ---- the individual repairs the chain must keep doing ----
 
     def test_duplicate_key_points_are_collapsed(self):
-        result = self._run("generic")
+        result = self._run()
         texts = [str(p.get("text", "")).strip() for p in result["key_points"]]
         self.assertEqual(len(texts), len(set(texts)))
         self.assertLess(len(result["key_points"]), len(self.payload["key_points"]))
 
     def test_unknown_scene_references_are_dropped(self):
-        result = self._run("generic")
+        result = self._run()
         known = {int(s["scene_id"]) for s in self.segments}
         for point in result["key_points"]:
             self.assertIn(int(point["scene_id"]), known)
@@ -95,19 +76,19 @@ class TextCoreGoldenTests(unittest.TestCase):
             self.assertIn(int(item["scene_id"]), known)
 
     def test_entity_not_present_in_sources_is_removed(self):
-        result = self._run("generic")
+        result = self._run()
         names = {e.get("name") for e in result["entities"]}
         self.assertNotIn("AutoCAD Plant 3D", names)
         self.assertIn("CADLib", names)
         self.assertIn("BuildChat", names)
 
     def test_every_scene_ends_up_enriched(self):
-        result = self._run("generic")
+        result = self._run()
         covered = {int(i["scene_id"]) for i in result["scene_enrichment"]}
         self.assertEqual(covered, {int(s["scene_id"]) for s in self.segments})
 
     def test_evidence_never_points_at_a_source_without_the_claim(self):
-        result = self._run("generic")
+        result = self._run()
         by_scene = {int(s["scene_id"]): s for s in self.segments}
         for point in result["key_points"]:
             scene = by_scene[int(point["scene_id"])]
@@ -123,16 +104,13 @@ class TextCoreGoldenTests(unittest.TestCase):
                     f"scene {point['scene_id']} has evidence {point['evidence']} but no sources",
                 )
 
-    def test_standard_number_is_canonicalised_only_under_nsrspec(self):
-        generic = self._run("generic")
-        nsrspec = self._run("nsrspec")
-        self.assertIn("СП 1.13.130.2020", generic["executive_summary"])
-        self.assertIn("СП 1.13130.2020", nsrspec["executive_summary"])
-        self.assertNotIn("СП 1.13.130.2020", nsrspec["executive_summary"])
+    def test_standard_number_remains_as_in_generic_report(self):
+        result = self._run()
+        self.assertIn("СП 1.13.130.2020", result["executive_summary"])
 
     def test_key_point_count_is_exactly_the_expected_number(self):
         """A count check, not just set membership: collapsing or losing points must fail."""
-        result = self._run("generic")
+        result = self._run()
         expected = _load("expected_generic.json")
         self.assertEqual(
             len(result["key_points"]), len(expected["key_points"]),
@@ -143,7 +121,7 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.assertEqual(len(result["scene_enrichment"]), len(expected["scene_enrichment"]))
 
     def test_no_two_key_points_are_identical(self):
-        result = self._run("generic")
+        result = self._run()
         pairs = [
             (int(p["scene_id"]), str(p.get("text", "")).strip().casefold())
             for p in result["key_points"]
@@ -152,7 +130,7 @@ class TextCoreGoldenTests(unittest.TestCase):
 
     def test_near_duplicate_claims_are_collapsed(self):
         """The fixture contains two identical CADLib claims; exactly one may survive."""
-        result = self._run("generic")
+        result = self._run()
         cadlib = [
             p for p in result["key_points"]
             if "cadlib" in str(p.get("text", "")).casefold()
@@ -161,7 +139,7 @@ class TextCoreGoldenTests(unittest.TestCase):
 
     def test_long_report_retains_late_supported_key_points(self):
         """The old config still loads, but cannot silently truncate the analytical list."""
-        core.configure_settings_reader(_reader("generic"))
+
         examples = ("Отметка пола", "Глубина котлована", "Уклон кровли", "Ширина пролета",
                     "Высота ограждений", "Размер проема", "Длина балки", "Количество ступеней",
                     "Освещение в коридоре", "Прочность раствора", "Класс бетона", "Толщина фанеры",
@@ -181,7 +159,7 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.assertIn("Высота антресоли", result["key_points"][-1]["text"])
 
     def test_two_supported_distinct_claims_in_one_scene_survive_once(self):
-        core.configure_settings_reader(_reader("generic"))
+
         claims = ["Отметка антресоли составляет 3120 мм.", "Усилие крепежа составляет 38 кН."]
         scene = {"scene_id": 1, "start": 0, "end": 90, "audio_transcript": " ".join(claims),
                  "ocr_text": "", "visual_description": ""}
@@ -194,7 +172,7 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.assertTrue(all(p["scene_id"] == 1 for p in result["key_points"]))
 
     def test_repeated_secondary_claim_across_scenes_does_not_duplicate(self):
-        core.configure_settings_reader(_reader("generic"))
+
         repeated = "Архив хранится в закрытой комнате здания."
         changed = "Отметка антресоли составляет 3120 мм."
         alternative = "Отметка антресоли составляет 3320 мм."
@@ -212,7 +190,7 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.assertIn(alternative, claims)
 
     def test_opposite_signed_values_are_distinct_and_need_source(self):
-        core.configure_settings_reader(_reader("generic"))
+
         negative = "Отметка пола составляет −5 мм."
         positive = "Отметка пола составляет +5 мм."
         def run(source, claims):
@@ -228,7 +206,7 @@ class TextCoreGoldenTests(unittest.TestCase):
             self.assertNotIn("+5 мм", run(negative, [positive]))
 
     def test_extra_claim_cannot_add_unsupported_value_or_unit(self):
-        core.configure_settings_reader(_reader("generic"))
+
         true_claim = "Отметка антресоли составляет 3120 мм."
         other_claim = "Усилие крепежа составляет 38 кН."
         scene = {"scene_id": 1, "start": 0, "end": 10,
@@ -266,21 +244,19 @@ class TextCoreGoldenTests(unittest.TestCase):
             ],
             "entities": [], "scene_enrichment": [], "uncertainties": [],
         }
-        core.configure_settings_reader(lambda n, f: (
-            "generic" if n == "domain_profile" else SETTINGS.get(n, f)))
         result = core.postprocess_text_llm_payload(pay, segs, "")
         texts = [str(p.get("text", "")).strip().casefold() for p in result["key_points"]]
         self.assertEqual(len(texts), len(set(texts)),
                          f"identical claim survived twice: {texts}")
 
     def test_every_report_has_distinct_claims(self):
-        result = self._run("generic")
+        result = self._run()
         texts = [str(p.get("text", "")).strip().casefold() for p in result["key_points"]]
         self.assertEqual(len(texts), len(set(texts)), "report contains duplicate claim text")
 
     def test_chain_is_deterministic(self):
-        first = self._run("generic")
-        second = self._run("generic")
+        first = self._run()
+        second = self._run()
         self.assertEqual(
             json.dumps(first, ensure_ascii=False, sort_keys=True),
             json.dumps(second, ensure_ascii=False, sort_keys=True),
@@ -289,7 +265,7 @@ class TextCoreGoldenTests(unittest.TestCase):
     def test_chain_does_not_mutate_its_input(self):
         payload_copy = copy.deepcopy(self.payload)
         segments_copy = copy.deepcopy(self.segments)
-        self._run("generic")
+        self._run()
         self.assertEqual(payload_copy, self.payload)
         self.assertEqual(segments_copy, self.segments)
 
@@ -316,48 +292,21 @@ class TextCoreGoldenTests(unittest.TestCase):
             "executive_summary": claim,
             "key_points": [{"scene_id": 1, "text": claim, "evidence": ["ocr"]}],
         }
-        for profile in ("generic", "nsrspec"):
+        for profile in ("generic",):
             with self.subTest(profile=profile):
-                core.configure_settings_reader(_reader(profile))
+
                 result = core.postprocess_text_llm_payload(copy.deepcopy(payload), [scene])
                 self.assertTrue(result["key_points"])
                 self.assertNotIn("44846", json.dumps(result, ensure_ascii=False))
 
-    def test_finalizer_grounds_summary_links_entities_and_reports_validation_issues(self):
-        """Exercise finalizer-only repairs that reconcile already performs elsewhere."""
-        core.configure_settings_reader(_reader("nsrspec"))
-        segments = [{
-            "scene_id": 1,
-            "start": 0.0,
-            "end": 12.0,
-            "audio_transcript": "Диктор сообщает, что уклон пандусов не соответствует нормативу.",
-            "ocr_text": "CADLib\nПроверка коллизий\nСП 1.13130.2020",
-            "visual_description": "Открыто окно проверки коллизий без отображённого результата.",
-        }]
-        payload = {
-            "executive_summary": "В 3D-модели выявлено, что уклон пандусов не соответствует нормативу.",
-            "topics": ["проверка"],
-            "key_points": [],
-            "entities": [{"name": "CADLib", "type": "software", "scene_ids": [99]}],
-            "scene_enrichment": [],
-            "uncertainties": [],
-        }
-        # Keep this case focused on finalization: the earlier reconcile stage also
-        # repairs entity references and would otherwise mask a broken finalizer.
-        with mock.patch.object(core, "reconcile_text_llm_result", side_effect=lambda value, *_: value):
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                result = core.postprocess_text_llm_payload(
-                    copy.deepcopy(payload), segments, "Старое резюме. СП 1.13.132.020"
-                )
-
-        self.assertIn("По словам диктора", result["executive_summary"])
-        self.assertIn("визуально не подтверждены", result["executive_summary"])
+    def test_finalizer_links_entities_without_rewriting_summary(self):
+        segments = [{"scene_id": 1, "ocr_text": "Workspace Monitor"}]
+        payload = {"executive_summary": "Текст исходной сводки.", "topics": [],
+                   "key_points": [], "entities": [{"name": "Workspace Monitor", "scene_ids": [99]}],
+                   "scene_enrichment": []}
+        result = core.postprocess_text_llm_payload(payload, segments)
+        self.assertEqual(result["executive_summary"], payload["executive_summary"])
         self.assertEqual(result["entities"][0]["scene_ids"], [1])
-        self.assertIn(
-            "неисправленный вариант номера СП остался в global_summary",
-            output.getvalue(),
-        )
 
 
 if __name__ == "__main__":

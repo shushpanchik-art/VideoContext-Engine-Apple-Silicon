@@ -2,9 +2,7 @@
 
 Two separate things are pinned here:
 
-1. Engine wiring. The engine must import the model-free core and hand it its own
-   request-aware ``setting()``. A missing import or a reader configured before the
-   import would be a startup-time NameError, so the ordering is asserted as well.
+1. Engine wiring. The engine uses the model-free core with one analysis path.
 
 2. Report invariants. These hold for *any* recording and any LLM output, so they
    catch qualitative regressions that string-matching tests cannot see: NSR
@@ -84,12 +82,10 @@ class EngineCoreWiringTests(unittest.TestCase):
                 f"{name} must live in vce_core, not be redefined in the engine",
             )
 
-    def test_reader_is_configured_after_both_setting_and_import(self):
-        idx_setting = self.source.index("def setting(")
-        idx_import = self.source.index("from vce_core.text_reconcile import")
-        idx_configure = self.source.index("_vce_core_configure_settings(setting)")
-        self.assertLess(idx_setting, idx_configure, "reader wired before setting() exists")
-        self.assertLess(idx_import, idx_configure, "reader wired before the import exists")
+    def test_no_removed_profile_is_loaded_by_the_analysis_route(self):
+        self.assertNotIn("domain_profiles", self.source)
+        analysis = next(node for node in self.tree.body if getattr(node, "name", "") == "analyze_video")
+        self.assertNotIn("domain_profile", {arg.arg for arg in analysis.args.args + analysis.args.kwonlyargs})
 
     def test_engine_uses_the_core_pipeline_entry_point(self):
         run_function = next(
@@ -112,27 +108,6 @@ class EngineCoreWiringTests(unittest.TestCase):
             "the engine must not re-orchestrate individual core stages",
         )
 
-    def test_baseline_summary_helper_is_imported_from_the_core(self):
-        imported_names = {
-            alias.name
-            for node in self.tree.body
-            if isinstance(node, ast.ImportFrom) and node.module == "vce_core.text_reconcile"
-            for alias in node.names
-        }
-        self.assertIn("_add_evidence_grounding_to_summary", imported_names)
-        analysis = next(
-            node for node in self.tree.body
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "analyze_video"
-        )
-        self.assertTrue(
-            any(
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "_add_evidence_grounding_to_summary"
-                for node in ast.walk(analysis)
-            ),
-            "the baseline summary path must call its imported core helper",
-        )
 
     def test_core_imports_no_ml_or_web_dependency(self):
         core_src = (ROOT / "vce_core" / "text_reconcile.py").read_text(encoding="utf-8")
@@ -168,15 +143,8 @@ class ReportInvariantTests(unittest.TestCase):
         self.segments = json.loads((FIXTURES / "segments.json").read_text(encoding="utf-8"))
         self.payload = json.loads((FIXTURES / "llm_payload.json").read_text(encoding="utf-8"))
 
-    def tearDown(self):
-        core.reset_settings_reader()
 
-    def _run(self, profile="generic"):
-        def reader(name, fallback):
-            if name == "domain_profile":
-                return profile
-            return SETTINGS.get(name, fallback)
-        core.configure_settings_reader(reader)
+    def _run(self):
         return core.postprocess_text_llm_payload(
             copy.deepcopy(self.payload), copy.deepcopy(self.segments), ""
         )
@@ -192,7 +160,7 @@ class ReportInvariantTests(unittest.TestCase):
             parts += [str(p) for p in item.get("key_points", [])]
         return " ".join(parts).casefold()
 
-    def test_generic_report_never_uses_canned_nsrspec_scenarios(self):
+    def test_report_never_uses_canned_domain_scenarios(self):
         """A generic report must not contain the hardcoded NSR scenario sentences.
 
         Product names such as CADLib or BuildChat are legitimate when the video
@@ -200,7 +168,7 @@ class ReportInvariantTests(unittest.TestCase):
         is the canned narration the NSR profile substitutes when speech mentions a
         ramp or a collision check.
         """
-        result = self._run("generic")
+        result = self._run()
         blob = self._all_text(result)
         canned = (
             "описывает загрузку xml в cadlib",
@@ -213,7 +181,7 @@ class ReportInvariantTests(unittest.TestCase):
         self.assertEqual(found, [], f"canned NSR narration in a generic report: {found}")
 
     def test_generic_report_has_no_ramp_vocabulary_unless_spoken(self):
-        result = self._run("generic")
+        result = self._run()
         blob = self._all_text(result)
         source_text = " ".join(
             str(s.get(k, "")) for s in self.segments
@@ -228,7 +196,7 @@ class ReportInvariantTests(unittest.TestCase):
 
     def test_any_product_mention_in_generic_report_is_grounded(self):
         """Product names may appear, but only when the sources actually show them."""
-        result = self._run("generic")
+        result = self._run()
         blob = self._all_text(result)
         source_text = " ".join(
             str(s.get(k, "")) for s in self.segments
@@ -242,7 +210,7 @@ class ReportInvariantTests(unittest.TestCase):
                 )
 
     def test_report_structure_is_complete(self):
-        result = self._run("generic")
+        result = self._run()
         for key in ("executive_summary", "topics", "key_points", "entities",
                     "scene_enrichment", "uncertainties"):
             self.assertIn(key, result, f"missing report section: {key}")
@@ -251,39 +219,28 @@ class ReportInvariantTests(unittest.TestCase):
         self.assertTrue(result["scene_enrichment"])
 
     def test_every_emitted_scene_id_exists_in_input(self):
-        result = self._run("generic")
+        result = self._run()
         known = {int(s["scene_id"]) for s in self.segments}
         for section in ("key_points", "scene_enrichment"):
             for item in result[section]:
                 self.assertIn(int(item["scene_id"]), known, f"{section} references unknown scene")
 
     def test_no_section_is_silently_empty_when_input_had_content(self):
-        result = self._run("generic")
+        result = self._run()
         self.assertTrue(result["topics"], "topics emptied out")
         self.assertTrue(result["entities"], "all entities were dropped")
         self.assertTrue(result["scene_enrichment"], "all enrichment was dropped")
 
     def test_summary_is_not_truncated_mid_word(self):
-        result = self._run("generic")
+        result = self._run()
         text = str(result["executive_summary"])
         self.assertFalse(text.endswith(" "), "summary ends with a dangling space")
         self.assertGreater(len(text.split()), 10, "summary collapsed to a stub")
 
     def test_topics_are_bounded_by_their_configured_limit(self):
-        result = self._run("generic")
+        result = self._run()
         self.assertLessEqual(len(result["topics"]), SETTINGS["text_llm_max_topics"])
 
-    def test_profile_switch_does_not_change_structure(self):
-        generic = self._run("generic")
-        nsrspec = self._run("nsrspec")
-        self.assertEqual(
-            sorted(generic.keys()), sorted(nsrspec.keys()),
-            "profile switch changed the report schema",
-        )
-        self.assertEqual(
-            len(generic["key_points"]), len(nsrspec["key_points"]),
-            "profile switch changed the number of key points",
-        )
 
 
 if __name__ == "__main__":
