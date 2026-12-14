@@ -35,7 +35,8 @@ class TextLlmOutputTimingTests(unittest.TestCase):
         loader = endpoints["download_registered_output"]
         loader.decorator_list = []
         cls.loader = compile(ast.Module(
-            body=[loader, endpoints["_vce_public_runtime_summary"]], type_ignores=[]
+            body=[loader, endpoints["_vce_public_runtime_summary"], endpoints["_vce_ffmpeg_ocr_frame_times"]],
+            type_ignores=[]
         ), str(ENGINE), "exec")
 
     def run_assembly(self, directory, *, enabled=True, generate_json=True, failed=False):
@@ -65,7 +66,8 @@ class TextLlmOutputTimingTests(unittest.TestCase):
             total_request_time=12.0, whisper_backend=None, whisper_device=None,
             whisper_acceleration=False, enable_apple_ocr=False, enable_ffmpeg_ocr=False,
             recognition_languages=["ru"], ffmpeg_ocr_available=False, ffmpeg_ocr_interval=0,
-            ffmpeg_ocr_workers=0, ffmpeg_ocr_records=[], ram_mode="fixture", stage_warnings=[],
+            ffmpeg_ocr_workers=0, ffmpeg_ocr_records=[], ffmpeg_scene_records=[], unassigned_asr=[],
+            ram_mode="fixture", stage_warnings=[],
             source_name="fixture.mp4", video_duration=11.0, skip_audio=False, skip_visual=False,
             audio_track_available=False, audio_auto_skipped=False, audio_probe_message=None,
             generate_json=generate_json, inference_backend="llama", text_llm_result=None,
