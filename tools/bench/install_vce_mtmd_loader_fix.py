@@ -4,11 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
+import fcntl
+import stat
+import tempfile
 import subprocess
 import sys
 import sysconfig
-from datetime import datetime
 from pathlib import Path
 
 MODULE_CONTENT = '''"""Prefer the venv-bundled llama.cpp native libraries over Homebrew copies."""
@@ -78,8 +79,11 @@ getattr(mtmd_cpp._libmtmd, "mtmd_get_video_config")
 from llama_cpp.llama_multimodal import Qwen3VLChatHandler
 with tempfile.NamedTemporaryFile(suffix=".gguf") as dummy:
     handler = Qwen3VLChatHandler(mmproj_path=dummy.name, verbose=False)
-    assert handler._mtmd_cpp is mtmd_cpp
-    handler.close()
+    try:
+        if handler._mtmd_cpp is not mtmd_cpp:
+            raise RuntimeError("Qwen3VL loaded a different MTMD shim.")
+    finally:
+        handler.close()
 
 print(json.dumps({
     "status": "passed",
@@ -94,75 +98,122 @@ print(json.dumps({
 """
 
 
-def atomic_write(path: Path, content: str, backup_dir: Path) -> str | None:
-    backup_name = None
-    if path.exists():
-        old = path.read_text(encoding="utf-8", errors="replace")
-        if old == content:
-            return None
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        backup = backup_dir / f"{path.name}.backup.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        shutil.copy2(path, backup)
-        backup_name = str(backup)
-    tmp = path.with_name(path.name + ".vce-tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
-    return backup_name
+def venv_site_packages(prefix, base_prefix, purelib):
+    prefix, base_prefix = Path(prefix).resolve(), Path(base_prefix).resolve()
+    configured = Path(purelib)
+    site = configured.resolve(strict=True)
+    if (prefix == base_prefix or not (prefix / "pyvenv.cfg").is_file()
+            or not site.is_dir() or not site.is_relative_to(prefix)
+            or configured.absolute() != site):
+        raise ValueError("Для MTMD требуется настоящий venv с собственным site-packages.")
+    return site
+
+
+def file_state(path):
+    if path.is_symlink() or path.exists() and not path.is_file():
+        raise ValueError(f"Неожиданный файл hook: {path}")
+    if path.is_file():
+        return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
+    return None
+
+
+def atomic_write(path, content, mode):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".vce-mtmd-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def verify_hook():
+    result = subprocess.run([sys.executable, "-c", VERIFY_CODE], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=60)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or f"exit={result.returncode}")
+    try:
+        receipt = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError) as error:
+        raise RuntimeError("Отсутствует валидная квитанция MTMD.") from error
+    if not isinstance(receipt, dict) or receipt.get("status") != "passed":
+        raise RuntimeError("MTMD не подтвердил проверку native libraries.")
+    return receipt
+
+
+def install_hook(site, backup_root, *, verify_only=False):
+    if verify_only:
+        return {**verify_hook(), "purelib": str(site), "backups": {}}
+    lock = os.open(site, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        requested = {site / "vce_mtmd_loader_fix.py": MODULE_CONTENT.encode(),
+                     site / "vce_mtmd_loader_fix.pth": PTH_CONTENT.encode()}
+        original = {path: file_state(path) for path in requested}
+        changed = {path: value for path, value in requested.items()
+                   if original[path] is None or original[path][0] != value}
+        backups = {}
+        if any(original[path] is not None for path in changed):
+            backup_root.mkdir(parents=True, exist_ok=True)
+            directory = Path(tempfile.mkdtemp(prefix="mtmd-", dir=backup_root))
+            for path in changed:
+                if original[path] is not None:
+                    backup = directory / path.name
+                    backup.write_bytes(original[path][0])
+                    backup.chmod(original[path][1])
+                    backups[path.name] = str(backup)
+
+        written = []
+        try:
+            for path, value in changed.items():
+                mode = original[path][1] if original[path] is not None else 0o644
+                atomic_write(path, value, mode)
+                written.append(path)
+            receipt = verify_hook()
+        except BaseException:
+            problems = []
+            for path in reversed(written):
+                try:
+                    state = file_state(path)
+                    if state is None or state[0] != requested[path]:
+                        raise RuntimeError(f"Hook изменён другим процессом: {path}")
+                    if original[path] is None:
+                        path.unlink()
+                    else:
+                        atomic_write(path, *original[path])
+                except (OSError, RuntimeError, ValueError) as error:
+                    problems.append(str(error))
+            if problems:
+                raise RuntimeError("Не удалось вернуть прежний hook: " + ", ".join(problems))
+            raise
+        return {**receipt, "purelib": str(site), "backups": backups}
+    finally:
+        os.close(lock)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backup-dir", default=str(Path.home() / "Downloads" / "VCE_mtmd_fix_backups"))
-    parser.add_argument("--report", default=None)
+    parser.add_argument("--backup-dir", type=Path, default=Path.home() / "Downloads/VCE_mtmd_fix_backups")
+    parser.add_argument("--report", type=Path)
     parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_args()
     if sys.platform != "darwin":
-        print("STOP: this installer is for macOS.")
+        print("STOP: this installer is for macOS.", file=sys.stderr)
         return 2
-
-    purelib = Path(sysconfig.get_paths()["purelib"])
-    module_path = purelib / "vce_mtmd_loader_fix.py"
-    pth_path = purelib / "vce_mtmd_loader_fix.pth"
-    backup_dir = Path(args.backup_dir).expanduser()
-    report_path = Path(args.report).expanduser() if args.report else None
-    backups = {}
-
-    if not args.verify_only:
-        backups = {
-            "module": atomic_write(module_path, MODULE_CONTENT, backup_dir),
-            "pth": atomic_write(pth_path, PTH_CONTENT, backup_dir),
-        }
-        print("Installed venv-scoped llama.cpp native-library resolver hook:", pth_path)
-        print("Homebrew libraries are not modified; core llama.cpp libraries must resolve from this venv bundle.")
-
-    result = subprocess.run(
-        [sys.executable, "-c", VERIFY_CODE],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
-    if result.stdout:
-        print(result.stdout.strip())
-    if result.returncode != 0:
-        message = {
-            "status": "failed", "python": sys.executable, "purelib": str(purelib),
-            "error": result.stderr.strip() or result.stdout.strip(), "backups": backups,
-        }
-        if report_path:
-            report_path.parent.mkdir(parents=True, exist_ok=True)
-            report_path.write_text(json.dumps(message, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print("STOP: coherent bundled llama.cpp/ggml/mtmd ABI preflight failed.")
-        print(message["error"])
-        return 3
-
     try:
-        payload = json.loads(result.stdout.strip().splitlines()[-1])
-    except Exception:
-        payload = {"status": "passed", "stdout": result.stdout.strip()}
-    payload.update({"purelib": str(purelib), "backups": backups})
-    if report_path:
+        site = venv_site_packages(sys.prefix, sys.base_prefix, sysconfig.get_paths()["purelib"])
+        receipt = install_hook(site, args.backup_dir.expanduser(), verify_only=args.verify_only)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        receipt = {"status": "failed", "python": sys.executable, "error": str(error)}
+    if args.report:
+        report_path = args.report.expanduser()
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print("Qwen3-VL native library pairing + mtmd ABI + handler import: PASSED")
-    return 0
+        report_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(receipt, ensure_ascii=False))
+    return 0 if receipt["status"] == "passed" else 3
 
 
 if __name__ == "__main__":

@@ -124,16 +124,19 @@ class EngineCoreWiringTests(unittest.TestCase):
         }
         self.assertEqual(imported & forbidden, set(), f"core gained heavy imports: {imported & forbidden}")
 
-    def test_core_has_no_module_level_side_effects(self):
+    def test_core_module_has_only_imports_and_function_definitions(self):
         core_src = (ROOT / "vce_core" / "text_reconcile.py").read_text(encoding="utf-8")
         tree = ast.parse(core_src)
-        for node in tree.body:
-            self.assertIsInstance(
-                node,
-                (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef,
-                 ast.Assign, ast.AnnAssign, ast.Expr, ast.ClassDef),
-                f"unexpected module-level node: {type(node).__name__}",
-            )
+        for index, node in enumerate(tree.body):
+            if index == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+                self.assertIsInstance(node.value.value, str)
+                continue
+            self.assertIsInstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef))
+            if isinstance(node, ast.FunctionDef):
+                self.assertFalse(node.decorator_list)
+                for default in [*node.args.defaults, *node.args.kw_defaults]:
+                    if default is not None:
+                        ast.literal_eval(default)
 
 
 class ReportInvariantTests(unittest.TestCase):
@@ -231,7 +234,7 @@ class ReportInvariantTests(unittest.TestCase):
         self.assertTrue(result["entities"], "all entities were dropped")
         self.assertTrue(result["scene_enrichment"], "all enrichment was dropped")
 
-    def test_summary_is_not_truncated_mid_word(self):
+    def test_summary_has_more_than_ten_words_and_no_trailing_space(self):
         result = self._run()
         text = str(result["executive_summary"])
         self.assertFalse(text.endswith(" "), "summary ends with a dangling space")

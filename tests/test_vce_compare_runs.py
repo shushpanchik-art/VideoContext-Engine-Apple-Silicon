@@ -15,7 +15,7 @@ SPEC.loader.exec_module(COMPARE)
 
 
 class VCECompareRunsTests(unittest.TestCase):
-    def test_missing_video_path_resolves_unique_same_name_under_downloads(self):
+    def test_missing_video_path_does_not_substitute_unique_same_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "Downloads"
             root.mkdir()
@@ -23,11 +23,9 @@ class VCECompareRunsTests(unittest.TestCase):
             actual.mkdir()
             video = actual / "telegram-cloud-document.mp4"
             video.write_bytes(b"fake video")
-            resolved, notice = COMPARE.resolve_video_path(
-                Path(tmp) / "old-folder" / video.name, search_root=root
-            )
-            self.assertEqual(resolved, video.resolve())
-            self.assertIn("автоматически найден", notice)
+            with self.assertRaisesRegex(ValueError, "укажи подтверждённый путь") as error:
+                COMPARE.resolve_video_path(Path(tmp) / "old-folder" / video.name, search_root=root)
+            self.assertIn(str(video), str(error.exception))
 
     def test_missing_video_path_shows_candidates_without_guessing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -45,8 +43,10 @@ class VCECompareRunsTests(unittest.TestCase):
             (root / "two").mkdir(parents=True)
             (root / "one" / "same.mp4").write_bytes(b"1")
             (root / "two" / "same.mp4").write_bytes(b"2")
-            with self.assertRaisesRegex(ValueError, "несколько файлов"):
+            with self.assertRaisesRegex(ValueError, "укажи подтверждённый путь") as error:
                 COMPARE.resolve_video_path(root / "missing" / "same.mp4", search_root=root)
+            for name in ("one", "two"):
+                self.assertIn(str(root / name / "same.mp4"), str(error.exception))
 
     def test_profile_file_accepts_named_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:

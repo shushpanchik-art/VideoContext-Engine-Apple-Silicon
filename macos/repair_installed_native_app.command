@@ -43,6 +43,10 @@ fi
 [[ -d "$APP_TARGET/Contents" && ! -L "$APP_TARGET" ]] || fail "Не найден самостоятельный пакет $APP_TARGET."
 [[ -d "$RESOURCE_DIR" ]] || fail "В приложении отсутствует Contents/Resources."
 [[ -f "$RESOURCE_DIR/start_server.command" ]] || fail "В приложении отсутствует start_server.command."
+if [[ -d "$RESOURCE_DIR/runtime" || -e "$RESOURCE_DIR/embedded_runtime.py" ]]; then
+  fail "Автономный VCE обновляется подписанным автономным пакетом."
+fi
+
 command -v xcrun >/dev/null 2>&1 || fail "Не найден swiftc. Установи Xcode Command Line Tools."
 command -v curl >/dev/null 2>&1 || fail "Не найден curl."
 

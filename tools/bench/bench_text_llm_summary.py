@@ -1131,36 +1131,6 @@ def delta(base, candidate):
     }
 
 
-def maybe_use_vce_python():
-    if importlib.util.find_spec("mlx_vlm") is not None:
-        return
-    try:
-        ps = subprocess.run(
-            ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5
-        ).stdout.splitlines()
-    except Exception:
-        ps = []
-    for row in ps:
-        low = row.lower()
-        if not any(x in low for x in ("videocontext", "uvicorn", "main:app", "vce_server")):
-            continue
-        m = re.search(r"(/\S*python(?:\d(?:\.\d+)?)?)", row)
-        if not m:
-            continue
-        py = m.group(1)
-        if not Path(py).is_file() or Path(py).resolve() == Path(sys.executable).resolve():
-            continue
-        try:
-            p = subprocess.run(
-                [py, "-c", "import mlx_vlm; print('ok')"], capture_output=True, text=True, timeout=10
-            )
-            if p.returncode == 0 and "ok" in p.stdout:
-                os.execve(py, [py, str(Path(__file__).resolve()), *sys.argv[1:]], os.environ.copy())
-        except Exception:
-            # If re-exec is unavailable, keep using the current interpreter.
-            pass
-
-
 def benchmark_variants(focused_quality=False):
     """Return the 9B variants to run; focused mode keeps baseline and Fast Summary."""
     all_variants = [
@@ -1296,7 +1266,9 @@ def main():
         token = github_token()
         check_github(token)
     try:
-        maybe_use_vce_python()
+        print(f"Исторический Text LLM benchmark: исходник {SOURCE_SHA}, Python {sys.executable}.")
+        if not importlib.util.find_spec("mlx_vlm"):
+            raise RuntimeError("Запустите этот benchmark проверенным Python, в котором установлен mlx-vlm.")
         if args.input_json:
             payload = json.loads(args.input_json.read_text(encoding="utf-8"))
             if not isinstance(payload.get("segments"), list) or not payload["segments"]:
@@ -1312,10 +1284,6 @@ def main():
         source = Path(str(meta.get("source") or (args.video.name if args.video else args.input_json.name))).name
         duration = float(meta.get("duration") or 0)
         input_hash = hashlib.sha256(json.dumps(segments, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        if not importlib.util.find_spec("mlx_vlm"):
-            raise RuntimeError(
-                "mlx-vlm не импортируется. Активируйте venv VideoContext Engine, затем запустите скрипт."
-            )
         mod = load_source(outdir)
         variants = benchmark_variants(args.focused_quality)
         runs = {}
@@ -1419,15 +1387,17 @@ def main():
         manifest = {
             "run_id": run_id,
             "benchmark_script_version": SCRIPT_VERSION,
-            "output_provenance_schema_version": "raw-final-and-sanitized-text-v2",
+            "output_provenance_schema_version": "raw-final-and-sanitized-text-v3",
             "started_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
             "video_basename": args.video.name if not args.input_json else source,
             "video_sha256": file_sha(args.video) if not args.input_json else None,
             "scene_count": len(segments),
             "repeats": args.repeats,
             "source_snapshot_sha": SOURCE_SHA,
+            "benchmark_scope": "historical_source_reproduction",
             "noise_threshold_pct": NOISE,
             "python": sys.version,
+            "python_executable_local_only": sys.executable,
             "platform": platform.platform(),
             "machine": platform.machine(),
             "focused_quality_run": bool(args.focused_quality),
@@ -1452,16 +1422,17 @@ def main():
             "quality_policy": {"timing_differences_within_5pct_are_noise": True, "manual_review_required": True},
             "runs": flat,
         }
-        public = copy.deepcopy(doc)
-        public["manifest"].pop("input_segments_sha256_local_only", None)
         outputs_doc = {
-            "manifest": {k: v for k, v in manifest.items() if k != "input_segments_sha256_local_only"},
+            "manifest": {k: v for k, v in manifest.items() if not k.endswith("_local_only")},
             "warning": "Generated Text LLM outputs are published; raw video and raw scene/transcript/OCR input are not published.",
             "outputs_by_variant": outputs,
         }
+        outputs_path = outdir / "llm_outputs.json"
+        write_json(outputs_path, outputs_doc)
+        manifest["outputs_sha256_local_only"] = file_sha(outputs_path)
         write_json(outdir / "metrics.local.json", doc)
+        public = {**doc, "manifest": {k: v for k, v in manifest.items() if not k.endswith("_local_only")}}
         write_json(outdir / "metrics.json", public)
-        write_json(outdir / "llm_outputs.json", outputs_doc)
         csvpath = outdir / "runs.csv"
         fields = [
             "variant",

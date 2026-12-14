@@ -6,4 +6,4 @@ if [[ "$#" -ne 0 ]]; then
   printf 'Этот launcher больше не принимает аргументы; настройки задаются через VCE_* environment variables.\n' >&2
   exit 2
 fi
-exec "$SCRIPT_DIR/vce_run_nsrspec_ab.command"
+exec /bin/bash "$SCRIPT_DIR/vce_run_nsrspec_ab.command"

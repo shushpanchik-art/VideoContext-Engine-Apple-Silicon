@@ -1,20 +1,15 @@
 from __future__ import annotations
 
-import gzip
 import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT_GZIP = ROOT / "scripts" / "vce_full_profile_benchmark.py.gz"
-with tempfile.TemporaryDirectory() as _module_temp:
-    SCRIPT = Path(_module_temp) / "vce_full_profile_benchmark.py"
-    SCRIPT.write_bytes(gzip.decompress(SCRIPT_GZIP.read_bytes()))
-    SPEC = importlib.util.spec_from_file_location("vce_full_profile_benchmark", SCRIPT)
-    assert SPEC and SPEC.loader
-    BENCH = importlib.util.module_from_spec(SPEC)
-    SPEC.loader.exec_module(BENCH)
+SCRIPT = ROOT / "scripts" / "vce_full_profile_benchmark.py"
+SPEC = importlib.util.spec_from_file_location("vce_full_profile_benchmark", SCRIPT)
+BENCH = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(BENCH)
 
 
 class VCEFullProfileBenchmarkTests(unittest.TestCase):
@@ -26,7 +21,7 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
             "enable_apple_ocr", "enable_ffmpeg_ocr", "ffmpeg_ocr_interval", "ffmpeg_ocr_workers",
             "whisper_acceleration", "enable_audio_features", "generate_summary", "generate_txt",
             "generate_json", "word_timestamps", "text_llm_enabled", "enable_stage_timing",
-            "enable_adaptive_keyframes", "enable_ocr_cache", "enable_mlx_whisper",
+            "enable_adaptive_keyframes", "enable_ocr_cache", "runtime_profile",
             "enable_fast_scene_detection", "response_format", "text_llm_max_tokens", "job_id",
         }
         properties = {key: {} for key in keys}
@@ -42,6 +37,28 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
         self.assertFalse(fields["generate_txt"])
         self.assertFalse(fields["generate_json"])
 
+    def test_baseline_does_not_validate_experiment_controls(self):
+        self.assertEqual([row[0] for row in BENCH.build_plan({}, {}, baseline_only=True)], ["baseline"])
+        with self.assertRaisesRegex(RuntimeError, "enable_adaptive_keyframes"):
+            BENCH.build_plan({}, {})
+
+    def test_upload_worker_reports_failure_before_opening_connection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            video = Path(temp) / "missing.mp4"
+            state = {}
+            BENCH.send_analysis("http://127.0.0.1:1", {}, video, "test-boundary", state)
+            self.assertTrue(state["done"])
+            self.assertIn("FileNotFoundError", state["transport_error"])
+            self.assertNotIn("http_status", state)
+
+    def test_runtime_table_uses_whisper_backend_and_device_from_the_response(self):
+        for backend, device in (("pytorch_whisper", "mps"), ("mlx_whisper", "cpu"), (None, None)):
+            with self.subTest(backend=backend, device=device):
+                payload = {"meta": {"timings": {"whisper": {"backend": backend, "device": device}}}}
+                row, = BENCH.runtime_stage_rows("baseline", "Baseline", payload, {"whisper_inference": 1})
+                self.assertEqual(row["processor"], device or "unknown")
+                self.assertIn(backend or "unknown", row["acceleration_or_method"])
+
     def test_smaller_memory_uses_conservative_vlm_resolution(self):
         properties = {key: {} for key in ("vlm_resolution", "enable_ffmpeg_ocr")}
         fields, _ = BENCH.build_base_fields(properties, {"ffmpeg_ocr_available": False}, 16 * 1024**3)
@@ -51,16 +68,16 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
     def test_experiments_are_one_factor_at_a_time_then_combined(self):
         properties = {key: {} for key in (
             "enable_adaptive_keyframes", "keyframes_per_scene", "enable_ocr_cache",
-            "enable_mlx_whisper", "enable_fast_scene_detection",
+            "runtime_profile", "enable_fast_scene_detection",
         )}
         plan = BENCH.build_plan({}, properties)
         self.assertEqual([item[0] for item in plan], [
-            "baseline", "adaptive_keyframes", "ocr_cache", "mlx_whisper_flag",
+            "baseline", "adaptive_keyframes", "ocr_cache", "mlx_parallel",
             "fast_scene_detection", "all_experiments",
         ])
         self.assertEqual(plan[1][2], {"enable_adaptive_keyframes": True, "keyframes_per_scene": 2})
         self.assertEqual(plan[2][2], {"enable_ocr_cache": True})
-        self.assertEqual(plan[3][2], {"enable_mlx_whisper": True})
+        self.assertEqual(plan[3][2], {"runtime_profile": "mlx_parallel"})
         self.assertEqual(plan[4][2], {"enable_fast_scene_detection": True})
 
     def test_multipart_content_length_matches_file_and_boundaries(self):

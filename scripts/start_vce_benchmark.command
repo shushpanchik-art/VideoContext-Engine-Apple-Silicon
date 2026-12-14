@@ -1,9 +1,10 @@
 #!/bin/bash
 set -Eeuo pipefail
 
-PROJECT="$HOME/VideoContext-Engine"
-PYTHON="$PROJECT/.venv/bin/python"
-SCRIPT="$PROJECT/scripts/vce_unattended_benchmark.py"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+PROJECT="${VCE_PROJECT_DIR:-$ROOT}"
+PYTHON="${VCE_BENCH_PYTHON:-$PROJECT/.venv/bin/python}"
+SCRIPT="$ROOT/scripts/vce_unattended_benchmark.py"
 LOG_DIR="$HOME/Library/Logs"
 LOG_FILE="$LOG_DIR/VideoContext Engine benchmark.log"
 

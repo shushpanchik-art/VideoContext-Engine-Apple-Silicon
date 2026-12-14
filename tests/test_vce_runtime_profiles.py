@@ -1,5 +1,4 @@
 import ast
-import contextvars
 import unittest
 from pathlib import Path
 
@@ -89,10 +88,11 @@ class TestRuntimeProfiles(unittest.TestCase):
         self.assertIn('"whisper_vlm_overlap_seconds":', self.source)
 
     def test_baseline_releases_pytorch_mps_cache_and_reports_zero_overlap(self):
-        stage = self.function_source("_vce_run_whisper_cpu_stage") if False else self.source
+        stage = self.function_source("_vce_run_whisper_cpu_stage")
+        analyze = self.function_source("analyze_video")
         self.assertIn("await asyncio.to_thread(torch.mps.synchronize)", stage)
         self.assertIn("release_accelerator_memory,", stage)
-        self.assertIn("if runtime_profile == VCE_RUNTIME_PROFILE_MLX_PARALLEL and all(v is not None", stage)
+        self.assertIn("if runtime_profile == VCE_RUNTIME_PROFILE_MLX_PARALLEL and all(v is not None", analyze)
         self.assertNotIn("def _vce_load_whisper_model(", stage)
 
     def test_example_resolution_matches_documented_baseline(self):

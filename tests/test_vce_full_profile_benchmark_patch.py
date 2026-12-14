@@ -78,6 +78,16 @@ class VCEBenchmarkRunnerPatchTests(unittest.TestCase):
         self.assertEqual(len(plan), 1)
         self.assertEqual(plan[0][0], "baseline")
 
+    def test_legacy_baseline_does_not_invoke_experiment_validator(self):
+        namespace = self._load()
+
+        def missing_experiment():
+            raise RuntimeError("Missing experiment control")
+
+        namespace["_vce_original_build_plan"] = missing_experiment
+        with patch.dict(os.environ, {"VCE_BENCH_ONLY_BASELINE": "1"}):
+            self.assertEqual(namespace["build_plan"]()[0][0], "baseline")
+
     def test_whisper_only_mode_keeps_speech_and_disables_other_models(self):
         namespace = self._load()
         with patch.dict(os.environ, {"VCE_BENCH_WHISPER_ONLY": "1"}):

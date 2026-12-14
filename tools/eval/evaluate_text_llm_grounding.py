@@ -105,7 +105,6 @@ def looks_like_text(key: str, value: str, parent_key: str = "") -> bool:
 def modality_for(path_parts: list[str]) -> str:
     """Classify by source-field provenance, never by the vocabulary of the claim."""
     keys = [part.casefold() for part in path_parts]
-    joined = ".".join(keys)
     if any(re.search(r"(?:audio|transcript|speech|spoken|utterance|dialogue|asr|voice)", key) for key in keys):
         return "audio_transcript"
     if any(re.search(r"(?:ocr|recognized_text|screen_text|subtitle_text|caption_text)", key) for key in keys):
@@ -554,16 +553,20 @@ def build_report(source_doc: dict[str, Any], outputs_doc: dict[str, Any],
                     "claims": claims,
                 })
             if run_reports:
+                claim_count = sum(row["claim_count"] for row in run_reports)
+                evaluable_count = sum(row["evaluable_claim_count"] for row in run_reports)
+                low_overlap_count = sum(row["low_overlap_review_cue_count"] for row in run_reports)
+                all_claim_pct = round(100 * low_overlap_count / claim_count, 1) if claim_count else None
                 report["variants"][report_variant] = {
                     "output_stage": stage_name,
                     "run_count": len(run_reports),
-                    "claim_count": sum(r["claim_count"] for r in run_reports),
-                    "low_overlap_review_cue_count": sum(r["low_overlap_review_cue_count"] for r in run_reports),
-                    "low_overlap_review_cue_pct": (
-                        round(
-                            100 * sum(r["low_overlap_review_cue_count"] for r in run_reports)
-                            / sum(r["claim_count"] for r in run_reports), 1
-                        ) if sum(r["claim_count"] for r in run_reports) else None
+                    "claim_count": claim_count,
+                    "evaluable_claim_count": evaluable_count,
+                    "low_overlap_review_cue_count": low_overlap_count,
+                    "low_overlap_review_cue_pct": all_claim_pct,
+                    "low_overlap_review_cue_pct_of_all_claims": all_claim_pct,
+                    "low_overlap_review_cue_pct_of_evaluable_claims": (
+                        round(100 * low_overlap_count / evaluable_count, 1) if evaluable_count else None
                     ),
                     "runs": run_reports,
                 }
@@ -587,13 +590,13 @@ def build_markdown(report: dict[str, Any], *, include_all_claims: bool = False) 
         "- If primary generation text is retained but JSON parsing fails, the report records a provenance warning; this diagnostic text is not treated as a parsed claim set. Private <think> blocks are removed before it is stored.",
         "- The Markdown view shows claims with diagnostic findings by default; use --all-claims for the full detail table. JSON always contains all claims.",
         "",
-        "| Variant | Runs | Claims | Low-overlap cues | Cue rate |",
-        "|---|---:|---:|---:|---:|",
+        "| Variant | Runs | All claims | Evaluable claims | Low-overlap cues | Rate among evaluable |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     if report.get("output_provenance_warnings"):
         table_index = next(
             index for index, line in enumerate(lines)
-            if line == "| Variant | Runs | Claims | Low-overlap cues | Cue rate |"
+            if line == "| Variant | Runs | All claims | Evaluable claims | Low-overlap cues | Rate among evaluable |"
         )
         warning_lines = [
             "",
@@ -605,8 +608,8 @@ def build_markdown(report: dict[str, Any], *, include_all_claims: bool = False) 
         lines[table_index:table_index] = warning_lines
     for name, row in report["variants"].items():
         lines.append(
-            f"| {name} | {row['run_count']} | {row['claim_count']} | {row['low_overlap_review_cue_count']} | "
-            f"{(str(row['low_overlap_review_cue_pct']) + '%') if row['low_overlap_review_cue_pct'] is not None else 'n/a'} |"
+            f"| {name} | {row['run_count']} | {row['claim_count']} | {row['evaluable_claim_count']} | {row['low_overlap_review_cue_count']} | "
+            f"{(str(row['low_overlap_review_cue_pct_of_evaluable_claims']) + '%') if row['low_overlap_review_cue_pct_of_evaluable_claims'] is not None else 'n/a'} |"
         )
     for name, row in report["variants"].items():
         lines.extend(["", f"## {name}", ""])

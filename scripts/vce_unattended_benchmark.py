@@ -2,9 +2,14 @@
 # -*- coding: utf-8 -*-
 """Unattended one-factor-at-a-time VCE benchmark. Does not edit local VCE settings."""
 from __future__ import annotations
-import argparse, datetime as dt, hashlib, json, mimetypes, pathlib, re, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+import argparse, datetime as dt, hashlib, http.client, json, math, mimetypes, pathlib, re, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 
-PROJECT_DEFAULT = pathlib.Path.home() / "VideoContext-Engine"
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from vce_core.benchmark_contract import (
+    FAILED_STATUSES, analysis_response_problem, form_boolean, form_properties, required_stage_problem,
+)
+
+PROJECT_DEFAULT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_API_URL = "http://127.0.0.1:7555"
 PARAMS = {
     "vlm_resolution": (128, 2048, [512, 768, 1024, 1280, 1536]),
@@ -15,10 +20,6 @@ PARAMS = {
     "vlm_max_tokens_scene": (16, 1024, [128, 220, 384, 512, 768]),
     "vlm_max_tokens_summary": (16, 2048, [128, 256, 512, 1024, 1536]),
     "ffmpeg_ocr_interval": (1, 60, [1, 2, 5, 10, 20]),
-}
-PROMPT_FALLBACKS = {
-    "visual_user_prompt": "Анализируй каждую сцену технического видео на русском языке в 1–3 коротких предложениях. Описывай только видимое: интерфейс, объект, действие, важные состояния, читаемые заголовки, числа, формулы, команды, ошибки и результаты. Используй OCR для точного написания видимых названий продуктов, стандартов, файлов и чисел, но учитывай ошибки OCR: при неразборчивом или противоречивом тексте не угадывай. Пересказывай смысл экрана; дословно цитируй только короткие точные подписи и критичные значения. Не вставляй целиком OCR-блоки, временные заголовки [Кадр ...] или длинные перечни элементов интерфейса. Не начинай с «Визуально:» и не смешивай описание с речью диктора. Не делай вывод о результате операции по названию окна или кнопки. Различай наблюдение и предположение; для похожих экранов отмечай конкретные изменения и новые функции. Если показана заставка THE END/КОНЕЦ, опиши только заставку.",
-    "summary_user_prompt": "Составь точный и краткий технический конспект на русском по сценам, аудио, OCR и визуальным описаниям. Выдели цель видео, основные этапы, технические детали, нормативы и параметры, решения и фактический итог. Сохраняй точные названия продуктов, стандартов, команд, файлов и числовые значения. Используй OCR для написания чётких видимых подписей; сопоставляй OCR с ASR по контексту и времени, учитывая возможные ошибки OCR. Если подпись однозначно читается и относится к той же сущности, используй её каноническое написание, но не переписывай исходные audio_transcript и ocr_text. Различай сказанное диктором, написанное на экране и непосредственно видимое. Если вывод озвучен, но на кадре только заставка, укажи, что вывод был в аудио, а не на изображении. Название окна не доказывает успешный результат операции. Не выдумывай причинно-следственные связи, нарушения или результаты, не подтверждённые источниками. Не создавай неопределённость, когда источники дополняют друг друга; сомнения отмечай при реальном расхождении или плохой читаемости. Избегай общих фраз и повторов. Заверши краткой сводкой, ключевыми выводами и практическими действиями, если они есть в видео.",
 }
 PROMPT_LIMITS = {"visual_user_prompt": 1000, "summary_user_prompt": 2000}
 PUBLIC_SETTING_KEYS = {
@@ -62,74 +63,63 @@ def post_form(url, fields, timeout=60, file_path=None, file_field="video_file"):
     chunks += [f"--{boundary}--\r\n".encode()]
     req=urllib.request.Request(url, data=b"".join(chunks), headers={"Content-Type":f"multipart/form-data; boundary={boundary}", "Accept":"application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r: return json.loads(r.read().decode("utf-8"))
-def get_current(project):
-    p=project/"videocontext_settings.json"
-    if not p.is_file(): raise RuntimeError(f"Не найден файл настроек: {p}")
-    data=json.loads(p.read_text(encoding="utf-8-sig"))
-    if not isinstance(data,dict): raise RuntimeError("Корень videocontext_settings.json должен быть JSON-объектом")
-    return data
-def five_values(key, current):
-    lo,hi,defaults=PARAMS[key]
-    try: c=float(current)
-    except (TypeError,ValueError): c=defaults[2]
-    # Four values near/far from the current setting, plus a plausible default.
-    if key in ("scene_threshold",):
-        vals=[max(lo,c*0.85), min(hi,c*1.15), max(lo,c*0.5), min(hi,c*1.8), defaults[2]]
-    else:
-        vals=[max(lo,c*0.85), min(hi,c*1.15), max(lo,c*0.5), min(hi,c*1.8), defaults[2]]
-    if key in ("vlm_resolution","keyframes_per_scene","vlm_max_tokens_scene","vlm_max_tokens_summary"):
-        vals=[int(round(v)) for v in vals]
-    else: vals=[round(float(v),3) for v in vals]
-    # ensure five distinct candidates, within API bounds
-    unique=[]
-    for v in vals:
-        v=max(lo,min(hi,v))
-        if v not in unique: unique.append(v)
-    for v in defaults:
-        if len(unique)>=5: break
-        if v not in unique: unique.append(v)
-    return unique[:5]
+def five_values(key, current, schema=None):
+    lo, hi, defaults = PARAMS[key]
+    schema = schema or {}
+    lo = max(lo, schema.get("minimum", lo))
+    hi = min(hi, schema.get("maximum", hi))
+    if lo > hi:
+        raise ValueError(f"{key}: диапазон API не пересекается с диапазоном бенчмарка.")
+    try:
+        center = float(current)
+    except (TypeError, ValueError):
+        center = defaults[2]
+    if not math.isfinite(center):
+        center = defaults[2]
+    integer = isinstance(defaults[0], int)
+    if integer:
+        lo, hi = math.ceil(lo), math.floor(hi)
+        if lo > hi:
+            raise ValueError(f"{key}: API не допускает целочисленных значений.")
+    candidates = [center * .85, center * 1.15, center * .5, center * 1.8, defaults[2], *defaults]
+    values = []
+    for value in candidates:
+        rounded = int(round(value)) if integer else round(value, 3)
+        bounded = max(lo, min(hi, rounded))
+        if bounded not in values:
+            values.append(bounded)
+    return values[:5]
+
+
 def openapi_fields(base_url):
-    spec=http_json(base_url+"/openapi.json")
-    op=spec.get("paths",{}).get("/api/v1/analyze",{}).get("post",{})
-    body=op.get("requestBody",{}).get("content",{})
-    schema={}
-    for media in ("multipart/form-data","application/x-www-form-urlencoded"):
-        sch=body.get(media,{}).get("schema",{})
-        if "$ref" in sch:
-            ref=sch["$ref"].split("/")[-1]
-            schema=spec.get("components",{}).get("schemas",{}).get(ref,{})
-        elif sch: schema=sch
-        if schema: break
-    props=schema.get("properties",{})
-    if not props: raise RuntimeError("OpenAPI не раскрывает поля POST /api/v1/analyze; остановка без изменений.")
-    if "video_file" not in props: raise RuntimeError("POST /api/v1/analyze не объявляет video_file; локальный путь не будет отправлен.")
-    # The API expects video_file as a multipart file upload, not a local path string.
+    props = form_properties(http_json(base_url + "/openapi.json"))
+    if "video_file" not in props:
+        raise RuntimeError("POST /api/v1/analyze не объявляет video_file; видео не будет отправлено.")
     return props
+
+
 def apply_prompt_limits(current, props):
-    """Use stable compact prompts when a saved prompt exceeds the API's declared limit.
-    This only changes the in-memory benchmark request; it never edits videocontext_settings.json.
-    """
+    """Omit a long prompt only when the endpoint advertises that exact default."""
     effective = dict(current)
     adjustments = {}
-    for key, fallback in PROMPT_FALLBACKS.items():
+    for key, fallback_limit in PROMPT_LIMITS.items():
         value = effective.get(key)
-        if not isinstance(value, str):
+        if value is None:
             continue
+        if not isinstance(value, str):
+            raise ValueError(f"{key}: ожидалась строка.")
         info = props.get(key, {})
         limit = info.get("maxLength")
-        if not isinstance(limit, int):
-            limit = PROMPT_LIMITS[key]
-        if len(value) > limit:
-            if len(fallback) > limit:
-                raise RuntimeError(f"Встроенный сокращённый промпт {key!r} тоже превышает лимит API: {len(fallback)} > {limit}.")
-            effective[key] = fallback
-            adjustments[key] = {
-                "original_characters": len(value),
-                "api_max_characters": limit,
-                "effective_characters": len(fallback),
-                "method": "replaced in benchmark request with a concise equivalent; local settings file unchanged",
-            }
+        if type(limit) is not int:
+            limit = fallback_limit
+        if len(value) <= limit:
+            continue
+        if info.get("default") != value:
+            raise ValueError(f"{key}: {len(value)} символов, API принимает до {limit}. "
+                             "Эквивалентный default API не подтверждён.")
+        effective.pop(key)
+        adjustments[key] = {"original_characters": len(value), "api_max_characters": limit,
+                            "method": "omitted; identical OpenAPI default verified"}
     return effective, adjustments
 
 def pick_worker_field(props):
@@ -143,21 +133,22 @@ def make_plan(current, worker_field, props):
     for key in PARAMS:
         if key not in props:
             raise RuntimeError(f"Параметр {key!r} отсутствует в OpenAPI локального движка. Не буду подменять его другим параметром.")
-        for i,value in enumerate(five_values(key,current.get(key,PARAMS[key][2][2])),1):
+        for i,value in enumerate(five_values(key,current.get(key,PARAMS[key][2][2]),props[key]),1):
             plan.append((f"{key}-{i}",{key:value}))
     if worker_field:
-        # five values, with a conservative range for common Tesseract thread pools
-        cur=current.get(worker_field,2)
-        try: c=int(cur)
-        except (TypeError,ValueError): c=2
-        vals=[]
-        for v in [1,max(1,c-1),c,min(16,c+1),min(32,max(4,c*2))]:
-            if v not in vals: vals.append(v)
-        for v in [1,2,4,8,16,32]:
-            if len(vals)>=5: break
-            if v not in vals: vals.append(v)
-        if worker_field not in props: raise RuntimeError("Поле числа OCR-воркеров не подтверждено OpenAPI.")
-        for i,v in enumerate(vals[:5],1): plan.append((f"{worker_field}-{i}",{worker_field:v}))
+        if worker_field not in props:
+            raise RuntimeError("Поле числа OCR-воркеров не подтверждено OpenAPI.")
+        schema = props[worker_field]
+        lo, hi = max(1, math.ceil(schema.get("minimum", 1))), min(8, math.floor(schema.get("maximum", 8)))
+        if lo > hi:
+            raise ValueError("Пустой диапазон числа OCR-воркеров.")
+        center = current.get(worker_field, 2)
+        if type(center) is not int:
+            center = 2
+        candidates = [lo, center - 1, center, center + 1, hi, *range(lo, hi + 1)]
+        values = list(dict.fromkeys(max(lo, min(hi, value)) for value in candidates))
+        for index, value in enumerate(values[:5], 1):
+            plan.append((f"{worker_field}-{index}", {worker_field: value}))
     else:
         raise RuntimeError("OpenAPI локального движка не объявляет поле параллельных Tesseract/OCR-воркеров; остановка вместо выдумывания имени.")
     # Explicit baseline comparison with optional FFmpeg/Tesseract OCR toggled.
@@ -169,35 +160,59 @@ def make_plan(current, worker_field, props):
                 ocr_field=name; break
     if not ocr_field:
         raise RuntimeError("OpenAPI не подтверждает boolean-переключатель дополнительного FFmpeg/Tesseract OCR.")
-    plan.append((f"{ocr_field}-opposite", {ocr_field: not bool(current.get(ocr_field,False))}))
+    plan.append((f"{ocr_field}-opposite", {ocr_field: not form_boolean(current.get(ocr_field))}))
     return plan,ocr_field
+def await_analysis(response, fields, record, base_url):
+    if isinstance(response, dict) and not (response.get("detail") or response.get("error")):
+        job_id = response.get("job_id") or response.get("task_id") or response.get("progress_id")
+        status = str(response.get("status", "")).strip().lower()
+        if job_id and "segments" not in response and status not in FAILED_STATUSES:
+            deadline = time.monotonic() + 6 * 60 * 60
+            url = base_url + "/api/v1/progress/" + urllib.parse.quote(str(job_id), safe="")
+            while time.monotonic() < deadline:
+                try:
+                    progress = http_json(url, timeout=10)
+                except (OSError, ValueError) as exc:
+                    record["progress_poll_error"] = str(exc)
+                    progress = None
+                if isinstance(progress, dict):
+                    record["latest_progress"] = progress
+                    status = str(progress.get("status", "")).strip().lower()
+                    if status in FAILED_STATUSES:
+                        raise RuntimeError(progress.get("message") or status)
+                    if status in {"done", "completed", "success"}:
+                        response = progress.get("result", progress)
+                        record["terminal_result"] = response
+                        break
+                time.sleep(10)
+            else:
+                record["request_outcome"] = "unknown"
+                raise TimeoutError("Истекли 6 часов ожидания завершения задания.")
+    problem = analysis_response_problem(response) or required_stage_problem(response, fields)
+    if problem:
+        raise RuntimeError(problem)
+
+
 def run_one(name, overrides, current, props, video, results_dir, index, total, run_id, base_url):
-    fields={}
-    for key in props:
-        if key in current: fields[key]=current[key]
-    fields.update({"video_url":"","response_format":"json","generate_txt":"false"})
-    # Preserve the user's TXT-off preference; never turn TXT on.
-    fields["generate_txt"]="false"
-    fields.update({k:str(v).lower() if isinstance(v,bool) else str(v) for k,v in overrides.items()})
-    # If exposed, request JSON only and keep the user's audio/summary preferences.
-    if "generate_summary" in props: fields["generate_summary"]="true"
+    fields = {key: current[key] for key in props if key in current and current[key] is not None}
+    fields.update(overrides)
+    fields.update({"video_url": "", "response_format": "json", "generate_txt": False, "generate_json": False})
+    # The benchmark stores its own JSON. All analysis choices, including the
+    # summary switch, come from the frozen base settings and the one override.
+    fields = {key: json.dumps(value, ensure_ascii=False) if isinstance(value, (bool, dict, list)) else value
+              for key, value in fields.items()}
     start=time.monotonic()
     record={"run_id":run_id,"index":index,"total":total,"name":name,"started_at":now(),"overrides":overrides,"settings_snapshot":{k:fields.get(k) for k in overrides}, "video_filename":video.name,"video_size_bytes":video.stat().st_size,"video_sha256":sha256_file(video) if video.stat().st_size<100_000_000 else None}
     try:
-        response=post_form(base_url+"/api/v1/analyze",fields,timeout=60*60*6,file_path=video,file_field="video_file")
+        try:
+            response = post_form(base_url + "/api/v1/analyze", fields, timeout=60 * 60 * 6, file_path=video)
+        except urllib.error.HTTPError:
+            raise
+        except (OSError, ValueError, http.client.HTTPException):
+            record["request_outcome"] = "unknown"
+            raise
         record["api_response"]=response
-        # Some local builds return a job ID and expose progress; poll only when identified.
-        job_id=response.get("job_id") or response.get("task_id") or response.get("progress_id") if isinstance(response,dict) else None
-        if job_id:
-            deadline=time.monotonic()+6*60*60
-            while time.monotonic()<deadline:
-                try: progress=http_json(base_url+"/api/v1/progress/"+urllib.parse.quote(str(job_id),safe=""),timeout=10)
-                except Exception as exc:
-                    record["progress_poll_error"]=str(exc); time.sleep(10); continue
-                record["latest_progress"]=progress
-                if progress.get("status") in ("done","completed","error","failed","cancelled"): break
-                time.sleep(10)
-            else: raise TimeoutError("Истекли 6 часов ожидания завершения задания")
+        await_analysis(response, fields, record, base_url)
         record["status"]="completed"
     except urllib.error.HTTPError as exc:
         try:
@@ -255,14 +270,23 @@ def main():
                     f"VCE уже выполняет задание {job_id} ({progress.get('message', 'без описания')}); benchmark не запущен."
                 )
 
-    current = get_current(project)
     props = openapi_fields(base_url)
+    active = http_json(base_url + "/api/v1/ui-settings")
+    if not isinstance(active, dict):
+        raise RuntimeError("Активные настройки API не являются JSON-объектом.")
+    current = {key: field["default"] for key, field in props.items() if "default" in field}
+    for key in ("video_file", "video_url", "local_video_token", "job_id"):
+        current.pop(key, None)
+    current.update(active)
+    if "recognition_languages_json" in props and active.get("recognition_languages"):
+        current["recognition_languages_json"] = active["recognition_languages"]
+    if "runtime_profile" in current:
+        current.pop("enable_mlx_whisper", None)
     current, prompt_adjustments = apply_prompt_limits(current, props)
     for key, adjustment in prompt_adjustments.items():
         print(
             f"WARN: {key} был длиннее лимита API ({adjustment['original_characters']} > "
-            f"{adjustment['api_max_characters']}); для прогонов будет использован сокращённый промпт "
-            f"({adjustment['effective_characters']} символов). Локальные настройки не меняются.",
+            f"{adjustment['api_max_characters']}); используется побайтно совпадающий default API.",
             file=sys.stderr,
         )
     worker = pick_worker_field(props)
@@ -310,30 +334,29 @@ def main():
     )
     print("Результаты будут храниться только локально:", results_dir)
 
+    records = []
     for index, (name, overrides) in enumerate(plan, 1):
         print(f"[{index}/{len(plan)}] {name} — {now()}", flush=True)
         out, record = run_one(
             name, overrides, current, props, video, results_dir, index, len(plan), run_id, base_url
         )
         print(f"  -> {record['status']} ({record['duration_seconds']}s); сохранено {out.name}", flush=True)
+        records.append(record)
+        if record.get("request_outcome") == "unknown":
+            print("Исход запроса неизвестен; следующие прогоны не запущены.", file=sys.stderr)
+            break
         if index == 1 and record["status"] != "completed":
-            raise RuntimeError(
-                "Первый baseline-прогон завершился ошибкой; benchmark остановлен. "
-                "Подробности находятся в локальном JSON результата."
-            )
+            print("Baseline завершился ошибкой; остальные прогоны не запущены.", file=sys.stderr)
+            break
 
     summary = {
         "run_id": run_id,
         "finished_at": now(),
         "total_runs": len(plan),
-        "completed": sum(
-            1 for path in results_dir.glob("*.json")
-            if path.name != "manifest.json" and json.loads(path.read_text(encoding="utf-8")).get("status") == "completed"
-        ),
-        "errors": sum(
-            1 for path in results_dir.glob("*.json")
-            if path.name != "manifest.json" and json.loads(path.read_text(encoding="utf-8")).get("status") == "error"
-        ),
+        "attempted": len(records),
+        "completed": sum(record["status"] == "completed" for record in records),
+        "errors": sum(record["status"] != "completed" for record in records),
+        "not_run": len(plan) - len(records),
         "storage": "local_only",
     }
     (results_dir / "summary.json").write_text(
@@ -341,7 +364,7 @@ def main():
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print("Полные ответы VCE и извлечённый текст остались на этом Mac; загрузки в GitHub не было.")
-    return 0
+    return 0 if summary["completed"] == len(plan) else 1
 
 
 if __name__ == "__main__":

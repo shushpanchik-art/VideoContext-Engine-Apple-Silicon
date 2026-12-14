@@ -93,8 +93,8 @@ class TestNSRInstallerCohort(unittest.TestCase):
             env["FIXTURE_CORRUPT"] = corrupt
         args = ["/bin/bash", str(self.command)]
         if normal:
-            # Execute the real normal path up to failure, in a synthetic local
-            # checkout. Guard stubs exist only in the test shell, not the installer.
+            # Retain fixture guards for the legacy non-verification invocation.
+            # The entry point must reject it before any write in the checkout. Guard stubs exist only in the test shell, not the installer.
             for command in (("init", "-q"), ("add", "."), ("-c", "user.name=Fixture",
                             "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")):
                 subprocess.run(["git", "-C", str(self.project), *command],
@@ -150,8 +150,15 @@ class TestNSRInstallerCohort(unittest.TestCase):
         self.assertFalse(self.requests.exists())
         self.assert_untouched()
 
+    def test_legacy_installation_is_refused_before_downloading_or_writing(self):
+        result = self.verify(normal=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Historical patch installation is retired", result.stderr)
+        self.assertFalse(self.requests.exists())
+        self.assert_untouched()
+
     def test_mismatch_at_last_member_leaves_project_and_backup_paths_untouched(self):
-        result = self.verify(override=ALTERNATE_REF, corrupt=SMOKE, normal=True)
+        result = self.verify(override=ALTERNATE_REF, corrupt=SMOKE)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"SHA mismatch для {SMOKE}", result.stderr)
         self.assertNotIn("PATCH_COHORT=VERIFIED", result.stdout)

@@ -12,11 +12,8 @@ mistakes the chain is supposed to repair.
 from __future__ import annotations
 
 import copy
-import contextlib
-import io
 import json
 import unittest
-from unittest import mock
 from pathlib import Path
 
 from vce_core import text_reconcile as core
@@ -87,22 +84,37 @@ class TextCoreGoldenTests(unittest.TestCase):
         covered = {int(i["scene_id"]) for i in result["scene_enrichment"]}
         self.assertEqual(covered, {int(s["scene_id"]) for s in self.segments})
 
-    def test_evidence_never_points_at_a_source_without_the_claim(self):
+    def test_unsupported_scene_six_claim_is_replaced_with_the_recorded_speech(self):
         result = self._run()
-        by_scene = {int(s["scene_id"]): s for s in self.segments}
-        for point in result["key_points"]:
-            scene = by_scene[int(point["scene_id"])]
-            sources = " ".join(
-                str(scene.get(k, "")) for k in ("audio_transcript", "ocr_text", "visual_description")
-            ).casefold()
-            if not str(point.get("text", "")).strip():
-                continue
-            # An empty evidence list is the correct outcome for an unsupported claim.
-            if point.get("evidence"):
-                self.assertTrue(
-                    sources.strip(),
-                    f"scene {point['scene_id']} has evidence {point['evidence']} but no sources",
-                )
+        speech = self.segments[5]["audio_transcript"]
+        self.assertEqual(
+            [p for p in result["key_points"] if p["scene_id"] == 6],
+            [{"scene_id": 6, "time": "00:01:32", "evidence": ["speech"],
+              "text": f"В речи говорится: «{speech.rstrip('.')}»."}],
+        )
+        self.assertNotIn("проектную документацию", json.dumps(result, ensure_ascii=False))
+
+    def test_exact_evidence_distinguishes_negation_units_and_modality(self):
+        scenes = [
+            {"scene_id": 1, "start": 0, "audio_transcript": "Нарушения не обнаружены."},
+            {"scene_id": 2, "start": 10, "ocr_text": "Длина шва: 120 мм."},
+            {"scene_id": 3, "start": 20, "audio_transcript": "Уклон не более 1:20."},
+            {"scene_id": 4, "start": 30, "ocr_text": "Температура −5 °C.",
+             "audio_transcript": "Ожидается нормальная температура."},
+        ]
+        statements = ["Нарушения обнаружены.", "Длина шва: 120 см.",
+                      "Уклон не менее 1:20.", "Температура −5 °C."]
+        payload = {"key_points": [{"scene_id": index + 1, "text": claim, "evidence": ["speech"]}
+                                  for index, claim in enumerate(statements)]}
+        result = core.reconcile_text_llm_result(payload, scenes, "")
+        points = {point["scene_id"]: point for point in result["key_points"]}
+        for index in range(1, 4):
+            self.assertNotEqual(points[index]["text"], statements[index - 1])
+        self.assertIn("не обнаружены", points[1]["text"])
+        self.assertIn("120 мм", points[2]["text"])
+        self.assertIn("не более 1:20", points[3]["text"])
+        self.assertEqual(points[4]["text"], statements[3])
+        self.assertEqual(points[4]["evidence"], ["ocr"])
 
     def test_standard_number_remains_as_in_generic_report(self):
         result = self._run()

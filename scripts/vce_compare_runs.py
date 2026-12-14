@@ -17,6 +17,11 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vce_core.benchmark_contract import (
+    FALSE_VALUES, TRUE_VALUES, analysis_response_problem, required_stage_problem,
+)
+
 FIELDS = {
     "analysis_mode", "vlm_model", "whisper_model", "vlm_resolution",
     "scene_threshold", "min_scene_duration", "max_scene_duration",
@@ -25,7 +30,9 @@ FIELDS = {
     "whisper_acceleration", "enable_audio_features", "generate_summary",
     "generate_txt", "generate_json", "word_timestamps", "visual_user_prompt",
     "summary_user_prompt", "text_llm_enabled", "text_llm_model", "text_llm_max_tokens",
-    "skip_audio", "skip_visual",
+    "skip_audio", "skip_visual", "runtime_profile", "enable_mlx_whisper",
+    "enable_ocr_cache", "enable_stage_timing", "enable_fast_scene_detection",
+    "enable_adaptive_keyframes", "ram_mode", "recognition_languages_json",
 }
 
 PROMPT_LIMITS = {
@@ -126,7 +133,16 @@ def effective_settings(base, overrides):
             validate_prompt_override(field, overrides[field])
 
     merged = {key: value for key, value in base.items() if key in FIELDS}
+    if base.get("recognition_languages") and "recognition_languages_json" not in merged:
+        merged["recognition_languages_json"] = base["recognition_languages"]
     merged.update(overrides)
+    if "runtime_profile" in merged:
+        if "enable_mlx_whisper" not in overrides:
+            merged.pop("enable_mlx_whisper", None)
+        elif value_for_form(merged["enable_mlx_whisper"]).lower() != (
+            "true" if merged["runtime_profile"] == "mlx_parallel" else "false"
+        ):
+            raise ValueError("enable_mlx_whisper противоречит runtime_profile.")
     form = {}
     for key, value in merged.items():
         if key not in FIELDS or value is None:
@@ -139,17 +155,12 @@ def effective_settings(base, overrides):
         raise ValueError(f"Недопустимый analysis_mode: {mode!r}")
     forced_skips = {"skip_audio": mode == "ocr_only", "skip_visual": mode != "full"}
     for field, forced in forced_skips.items():
-        if field not in overrides:
-            form[field] = "true" if forced else "false"
-            continue
-        explicit = form.get(field, "").strip().lower()
-        truthy = {"1", "true", "t", "yes", "y", "on"}
-        falsy = {"0", "false", "f", "no", "n", "off"}
-        if explicit not in truthy | falsy:
+        value = form.get(field, "true" if forced else "false").strip().lower()
+        if value not in TRUE_VALUES | FALSE_VALUES:
             raise ValueError(f"{field} должен быть логическим значением.")
-        if forced and explicit in falsy:
+        if forced and field in overrides and value in FALSE_VALUES:
             raise ValueError(f"{field}=false несовместим с analysis_mode={mode!r}.")
-        form[field] = "true" if explicit in truthy else "false"
+        form[field] = "true" if forced or value in TRUE_VALUES else "false"
     form.update({
         "analysis_mode": mode,
         "response_format": "json",
@@ -161,19 +172,8 @@ def effective_settings(base, overrides):
 
 
 def result_status(payload, form):
-    """An HTTP success is not a successful run if a required Text LLM stage failed."""
-    stage = payload.get("text_llm")
-    if not isinstance(stage, dict):
-        stage = {}
-    status = str(stage.get("status", "")).strip().lower()
-    required = str(form.get("text_llm_enabled", "")).strip().lower() in {
-        "1", "true", "t", "yes", "y", "on",
-    }
-    if stage.get("error") or status in {"error", "failed", "cancelled"}:
-        return "incomplete", f"Text LLM: {stage.get('error') or status}"
-    if required and status != "success":
-        return "incomplete", f"Text LLM: ожидаемый этап не подтверждён ({status or 'нет статуса'})."
-    return "ok", ""
+    problem = analysis_response_problem(payload) or required_stage_problem(payload, form)
+    return ("incomplete", problem) if problem else ("ok", "")
 
 
 def send_chunk(connection, data):
@@ -267,16 +267,11 @@ def resolve_video_path(requested_path: Path, search_root: Path | None = None) ->
             pass
 
     exact_matches = sorted(set(exact_matches), key=lambda item: str(item).casefold())
-    if len(exact_matches) == 1:
-        resolved = exact_matches[0]
-        return resolved, (
-            f"Внимание: исходный путь не найден; автоматически найден файл с тем же именем: {resolved}"
-        )
-    if len(exact_matches) > 1:
+    if exact_matches:
         options = "\n".join(f"  - {candidate}" for candidate in exact_matches[:10])
         raise ValueError(
             f"Видео не найдено по указанному пути: {requested}\n"
-            f"В Downloads найдено несколько файлов с именем {requested.name!r}; выбери нужный явно:\n{options}"
+            f"Найдены файлы с именем {requested.name!r}; укажи подтверждённый путь явно:\n{options}"
         )
 
     recent_videos.sort(key=lambda item: item[0], reverse=True)
@@ -595,7 +590,11 @@ def main(argv=None):
             })
             print(f"[{index}/{len(profiles)}] {profile['name']}: {video.name}", flush=True)
             try:
-                payload, status, elapsed = post_video(args.base_url, video, form, args.timeout)
+                try:
+                    payload, status, elapsed = post_video(args.base_url, video, form, args.timeout)
+                except (OSError, http.client.HTTPException):
+                    record["request_outcome"] = "unknown"
+                    raise
                 report = make_report(profile["name"], payload, elapsed)
                 write_json(run_dir / "result.json", payload)
                 (run_dir / "report.txt").write_text(report, encoding="utf-8")
@@ -621,10 +620,16 @@ def main(argv=None):
             except Exception as exc:
                 record["error"] = str(exc)
                 (run_dir / "error.txt").write_text(str(exc) + "\n", encoding="utf-8")
-                write_json(run_dir / "run.json", {"profile": profile["name"], "status": "failed", "error": str(exc), "settings": form})
+                write_json(run_dir / "run.json", {
+                    "profile": profile["name"], "status": "failed", "error": str(exc), "settings": form,
+                    **({"request_outcome": "unknown"} if record.get("request_outcome") == "unknown" else {}),
+                })
                 print(f"    ошибка: {exc}", file=sys.stderr, flush=True)
             results.append(record)
             write_comparison(out_dir, video, results)
+            if record.get("request_outcome") == "unknown":
+                print("Исход запроса неизвестен; следующие профили не запущены.", file=sys.stderr)
+                break
         good = sum(item["status"] == "ok" for item in results)
         print(f"\nГотово: {good} из {len(results)} запусков успешно.")
         print(f"Сравнение в браузере: {out_dir / 'comparison.html'}")

@@ -8,12 +8,16 @@ not a semantic truth oracle; the generated report always requires human review.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import datetime as dt
 import json
 import re
 import statistics
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.eval.evaluate_text_llm_grounding import build_source_index
 
 SCRIPT_VERSION = "2026.10.27.6-universal-default"
 
@@ -122,11 +126,8 @@ def source_data(path: Path):
     segments = data.get("segments")
     if not isinstance(segments, list) or not segments:
         raise RuntimeError("В исходном JSON отсутствует непустой массив segments.")
-    meta = data.get("meta") or {}
-    evidence_parts = [str(meta.get("global_summary") or "")]
-    for seg in segments:
-        evidence_parts.extend(collect_strings(seg))
-    evidence_text = "\n".join(x for x in evidence_parts if x)
+    _, evidence_items = build_source_index(data)
+    evidence_text = "\n".join(item["text"] for item in evidence_items)
     ids = []
     for i, seg in enumerate(segments, 1):
         sid = seg.get("scene_id", i) if isinstance(seg, dict) else i
@@ -422,7 +423,12 @@ def quality_run(output, source_segments, scene_ids, evidence, metric_run, profil
     garbled_fragments = []
     fragments = [("executive_summary", summary)]
     fragments.extend((f"topics[{i}]", str(value)) for i, value in enumerate(output_items(output, "topics")))
-    fragments.extend((f"topics[{i}]", str(value)) for i, value in enumerate(suspected_topics))
+    fragments.extend((f"uncertainties[{i}]", str(value))
+                     for i, value in enumerate(output_items(output, "uncertainties")))
+    fragments.extend(
+        (f"entities[{i}].name", str(value.get("name") or "") if isinstance(value, dict) else str(value))
+        for i, value in enumerate(output_items(output, "entities"))
+    )
     for i, item in enumerate(key_points):
         if isinstance(item, dict):
             fragments.append((f"key_points[{i}].text", str(item.get("text") or item.get("description") or "")))
@@ -484,14 +490,6 @@ def quality_run(output, source_segments, scene_ids, evidence, metric_run, profil
             1.0 if not source_atoms
             else len(source_atoms & (generated_atoms | output_term_atoms)) / len(source_atoms)
         )
-        overclaims = [match.group(0) for match in OVERCLAIM_RE.finditer(all_text)]
-        if overclaims:
-            warnings.append("claims_of_visual_confirmation_need_manual_evidence_check")
-        generic_texts = [str(item.get(field) or "") for item in enrichment if isinstance(item, dict)
-                         for field in ("topic", "improved_description")]
-        generic_hits = [text for text in generic_texts if GENERIC_RE.search(text)]
-        if generic_hits:
-            warnings.append(f"generic_scene_enrichment_texts:{len(generic_hits)}")
     else:
         source_atoms = set()
         generated_atoms = set()
@@ -500,9 +498,6 @@ def quality_run(output, source_segments, scene_ids, evidence, metric_run, profil
         missing_atoms = []
         unsupported_atoms = []
         atom_coverage = None
-        overclaims = []
-        generic_hits = []
-        warnings.append("semantic_grounding_and_domain_facts_not_evaluated_by_generic_profile")
 
     overclaims = [match.group(0) for match in OVERCLAIM_RE.finditer(all_text)]
     if overclaims:
@@ -568,6 +563,8 @@ def quality_run(output, source_segments, scene_ids, evidence, metric_run, profil
         "status": status,
         "hard_issues": sorted(set(issues)),
         "warnings": sorted(set(warnings)),
+        "notes": (["semantic_grounding_and_domain_facts_not_evaluated_by_generic_profile"]
+                  if profile == "generic" else ["domain_heuristics_require_manual_review"]),
         "scene_coverage_pct": round(scene_coverage * 100, 1),
         "key_point_scene_coverage_pct": round(key_point_scene_coverage * 100, 1),
         "expected_scene_count": len(expected),
@@ -615,26 +612,68 @@ def median_or_none(values):
     return statistics.median(numeric_values) if numeric_values else None
 
 
-def find_metrics_run(metrics_doc, variant, iteration):
-    for row in metrics_doc.get("runs", []):
-        if row.get("variant") == variant and int(row.get("iteration", -1)) == int(iteration):
-            return row
-    return {}
+def matched_runs(metrics_doc, outputs_doc, segments, outputs_sha256):
+    metrics_manifest = metrics_doc.get("manifest")
+    output_manifest = outputs_doc.get("manifest")
+    if not isinstance(metrics_manifest, dict) or not isinstance(output_manifest, dict):
+        raise RuntimeError("Не найден манифест обоих файлов замера.")
+    run_id = metrics_manifest.get("run_id")
+    if not isinstance(run_id, str) or not run_id or run_id != output_manifest.get("run_id"):
+        raise RuntimeError("run_id метрик и выходов не совпадает.")
+    segments_sha256 = hashlib.sha256(json.dumps(segments, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if segments_sha256 != metrics_manifest.get("input_segments_sha256_local_only"):
+        raise RuntimeError("SHA исходных segments не совпадает с локальным манифестом замера.")
+    output_pin = metrics_manifest.get("outputs_sha256_local_only")
+    if output_pin is not None and output_pin != outputs_sha256:
+        raise RuntimeError("llm_outputs.json не совпадает с SHA локального манифеста.")
+    if output_pin is None and metrics_manifest.get("output_provenance_schema_version") == "raw-final-and-sanitized-text-v3":
+        raise RuntimeError("Отсутствует SHA llm_outputs.json из локального манифеста.")
+
+    metrics = {}
+    metric_rows = metrics_doc.get("runs")
+    variants = outputs_doc.get("outputs_by_variant")
+    if not isinstance(metric_rows, list) or not metric_rows or not isinstance(variants, dict) or not variants:
+        raise RuntimeError("Не найден поитерационный набор outputs и метрик.")
+    for row in metric_rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("variant"), str)
+                or not row["variant"] or type(row.get("iteration")) is not int):
+            raise RuntimeError("Некорректный идентификатор варианта или итерации в метриках.")
+        key = (row["variant"], row["iteration"])
+        if key in metrics:
+            raise RuntimeError(f"Повтор метрик {key}.")
+        metrics[key] = row
+
+    outputs = {}
+    for name, items in variants.items():
+        if not isinstance(items, list) or not any(key[0] == name for key in metrics):
+            raise RuntimeError(f"Выходы варианта {name!r} не соответствуют метрикам.")
+        for item in items:
+            if not isinstance(item, dict) or type(item.get("iteration")) is not int:
+                raise RuntimeError(f"Некорректная итерация выхода {name!r}.")
+            key = (name, item["iteration"])
+            if key in outputs or key not in metrics:
+                raise RuntimeError(f"Выход {key} повторяется либо не имеет собственных метрик.")
+            if item.get("model") and item["model"] != metrics[key].get("model"):
+                raise RuntimeError(f"Модель выхода {key} не совпадает с метриками.")
+            embedded = item.get("metrics")
+            if embedded is not None and (not isinstance(embedded, dict)
+                                         or any(value != metrics[key].get(field) for field, value in embedded.items())):
+                raise RuntimeError(f"Записанные у выхода {key} показатели не совпадают с метриками.")
+            outputs[key] = item
+    paired = {}
+    for key, metric in metrics.items():
+        if key not in outputs and metric.get("success") is True:
+            raise RuntimeError(f"Успешный замер {key} не имеет выхода.")
+        paired.setdefault(key[0], []).append((metric, outputs.get(key, {})))
+    return run_id, paired
 
 
 def latest_results_dir(root: Path):
     if (root / "metrics.local.json").is_file() and (root / "llm_outputs.json").is_file():
         return root
-    options = []
-    for child in root.iterdir() if root.exists() else []:
-        if child.is_dir() and (child / "metrics.local.json").is_file() and (child / "llm_outputs.json").is_file():
-            options.append(child)
-    if not options:
-        raise RuntimeError(
-            f"Не найден results-dir с metrics.local.json и llm_outputs.json: {root}. "
-            "Укажите --results-dir с каталогом завершённого запуска."
-        )
-    return max(options, key=lambda p: p.stat().st_mtime)
+    raise RuntimeError(
+        f"Укажите точный каталог завершённого запуска с metrics.local.json и llm_outputs.json: {root}"
+    )
 
 
 def build_report(report):
@@ -645,6 +684,7 @@ def build_report(report):
         f"- Run: {report['run_id']}",
         f"- Audited at: {report['audited_at']}",
         f"- Source scenes: {report['source_scene_count']}",
+        f"- Artifact binding: {report['artifact_binding']}",
         "- Policy: quality gate first; runtime is only a tie-breaker after defects are reviewed.",
         f"- Audit profile: {report.get('profile', 'generic')}",
         "- Generic profile checks structure and basic text integrity only; it does not apply video-specific keywords or semantics.",
@@ -717,19 +757,22 @@ def main():
         if not source_path.is_file():
             raise RuntimeError(f"Не найден source JSON: {source_path}")
         metrics_doc = read_json(metrics_path)
-        outputs_doc = read_json(outputs_path)
+        outputs_bytes = outputs_path.read_bytes()
+        outputs_doc = json.loads(outputs_bytes.decode("utf-8-sig"))
         _source, source_segments, scene_ids, evidence = source_data(source_path)
-        output_variants = outputs_doc.get("outputs_by_variant")
-        if not isinstance(output_variants, dict) or not output_variants:
-            raise RuntimeError("В llm_outputs.json отсутствует outputs_by_variant.")
+        run_id, output_variants = matched_runs(metrics_doc, outputs_doc, source_segments,
+                                                hashlib.sha256(outputs_bytes).hexdigest())
 
         report = {
             "script_version": SCRIPT_VERSION,
-            "run_id": (metrics_doc.get("manifest") or {}).get("run_id") or (outputs_doc.get("manifest") or {}).get("run_id"),
+            "run_id": run_id,
             "audited_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "source_json_path": str(source_path),
             "results_dir": str(results_dir),
             "source_scene_count": len(scene_ids),
+            "artifact_binding": ("output_sha256_and_run_iteration"
+                                 if metrics_doc["manifest"].get("outputs_sha256_local_only") is not None
+                                 else "legacy_run_iteration_and_source_sha256"),
             "policy": "quality_gate_first_speed_tiebreak_only",
             "profile": args.profile,
             "variants": {},
@@ -737,17 +780,19 @@ def main():
         for variant, runs in output_variants.items():
             run_results = []
             durations = []
-            for item in runs if isinstance(runs, list) else []:
-                iteration = item.get("iteration", 0)
-                model_run = find_metrics_run(metrics_doc, variant, iteration)
+            for model_run, item in runs:
                 audit = quality_run(item.get("output"), source_segments, scene_ids, evidence, model_run, profile=args.profile)
+                if model_run.get("success") is not True:
+                    audit["hard_issues"].append("benchmark_iteration_not_successful")
+                    audit["status"] = "HOLD"
                 run_seconds = model_run.get("total_seconds")
-                if isinstance(run_seconds, (int, float)):
-                    durations.append(float(run_seconds))
+                run_seconds = float(run_seconds) if type(run_seconds) in (int, float) and run_seconds > 0 else None
+                if run_seconds is not None and audit["status"] != "HOLD":
+                    durations.append(run_seconds)
                 run_results.append({
-                    "iteration": iteration,
+                    "iteration": model_run["iteration"],
                     "model": model_run.get("model"),
-                    "total_seconds": run_seconds if isinstance(run_seconds, (int, float)) else item.get("metrics", {}).get("total_seconds"),
+                    "total_seconds": run_seconds,
                     **audit,
                 })
             if not run_results:

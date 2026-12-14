@@ -16,7 +16,6 @@ import platform
 import re
 import stat
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -29,8 +28,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from tools.bench.vce_runtime_watchdog import capture, local_listener_endpoint, pids_listening
+from vce_core.benchmark_contract import FAILED_STATUSES, analysis_response_problem, required_stage_problem
+
 DEFAULT_API = "http://127.0.0.1:7555"
-DEFAULT_SETTINGS = Path.home() / "VideoContext-Engine" / "videocontext_settings.json"
+EMBEDDED_SETTINGS = Path.home() / "Library/Application Support/VideoContext Engine/settings.json"
+DEFAULT_SETTINGS = EMBEDDED_SETTINGS if EMBEDDED_SETTINGS.is_file() else ROOT / "videocontext_settings.json"
+REQUEST_TIMEOUT = 6 * 60 * 60
+READ_ONLY_SETTINGS = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "recognition_language_options",
+                      "qwen35_text_stage_note"}
 LOG_CANDIDATES = [
     Path("/tmp/vce-live-mlx-audio-test.log"),
     Path("/tmp/vce-live-mlx-test.log"),
@@ -44,7 +52,6 @@ PERSISTED_PROMPT_FIELDS = {"visual_user_prompt", "summary_user_prompt"}
 COMMON_BACKEND_SETTINGS = {
     "runtime_profile": "baseline_mps_sequential",
     "ram_mode": "ram-",
-    "enable_mlx_whisper": False,
     "vlm_model": "mlx-community/Qwen3-VL-8B-Instruct-4bit",
     "text_llm_model": "mlx-community/Qwen3.5-9B-MLX-4bit",
     "whisper_model": "large",
@@ -113,6 +120,7 @@ def classify_backend_failure(
     http_status: int | None,
     response_data: Any,
     server_event_lines: list[str] | None = None,
+    request_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Distinguish native MTMD context failures from generic API errors."""
     detail = response_data.get("detail") if isinstance(response_data, dict) else None
@@ -125,19 +133,8 @@ def classify_backend_failure(
     evidence.extend(str(line) for line in (server_event_lines or []) if line)
     combined = "\n".join(evidence)
     lowered = combined.lower()
-    # HTTP 200 only means the endpoint returned a payload. A failed Text LLM
-    # post-processing stage is still a failed benchmark pass.
-    if http_status == 200 and text_llm_status == "failed":
-        code = "TEXT_LLM_FAILED"
-    elif http_status == 200:
-        meta = response_data.get("meta") if isinstance(response_data, dict) else None
-        segments = response_data.get("segments") if isinstance(response_data, dict) else None
-        count = meta.get("scene_count") if isinstance(meta, dict) else None
-        if detail or not isinstance(segments, list) or type(count) is not int or count != len(segments):
-            code = "INVALID_ANALYSIS_RESPONSE"
-        else:
-            code = "PASS"
-    elif "unexpected empty grammar stack" in lowered:
+    stage_problem = None
+    if "unexpected empty grammar stack" in lowered:
         code = "NATIVE_GRAMMAR_ABORT"
     elif any(marker in lowered for marker in (
         "failed to load mtmd context",
@@ -145,6 +142,15 @@ def classify_backend_failure(
         "mtmd_init_from_file failed",
     )):
         code = "MTMD_CONTEXT_FAILED"
+    elif http_status == 200 and (text_llm_status in FAILED_STATUSES or text_llm_error):
+        code = "TEXT_LLM_FAILED"
+    elif http_status == 200:
+        stage_problem = analysis_response_problem(response_data)
+        if stage_problem:
+            code = "INVALID_ANALYSIS_RESPONSE"
+        else:
+            stage_problem = required_stage_problem(response_data, request_fields or {})
+            code = "REQUIRED_STAGE_UNVERIFIED" if stage_problem else "PASS"
     elif http_status is not None or detail:
         code = "API_ERROR"
     else:
@@ -153,7 +159,7 @@ def classify_backend_failure(
         "code": code,
         "http_status": http_status,
         "text_llm_status": text_llm_status or None,
-        "error_text": str(text_llm_error or detail or next((line for line in (server_event_lines or []) if line), "")) or None,
+        "error_text": str(text_llm_error or detail or stage_problem or next((line for line in (server_event_lines or []) if line), "")) or None,
         "evidence_lines": [line for line in (server_event_lines or []) if any(
             token in line.lower() for token in ("mtmd", "mmproj", "context", "traceback", "exception", "text llm", "invalid json", "jsondecodeerror", "grammar stack")
         )][-40:],
@@ -187,6 +193,7 @@ def restore_settings_file(settings_path: Path, snapshot_path: Path) -> dict[str,
     snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
     if not isinstance(live, dict) or not isinstance(snapshot, dict):
         raise ValueError("settings and snapshot roots must be JSON objects")
+    snapshot = {key: value for key, value in snapshot.items() if key not in READ_ONLY_SETTINGS}
     live.update(snapshot)
     mode = stat.S_IMODE(settings_path.stat().st_mode)
     temporary = settings_path.with_name(settings_path.name + f".restore-{os.getpid()}")
@@ -326,6 +333,12 @@ def resolve_form_fields(settings: dict[str, Any], properties: dict[str, Any], pr
     for name in PERSISTED_PROMPT_FIELDS:
         if name in properties:
             origins[name] = "omitted from multipart; use running VCE's persisted prompt"
+    if "runtime_profile" in fields:
+        fields.pop("enable_mlx_whisper", None)
+        origins.pop("enable_mlx_whisper", None)
+    if "recognition_languages_json" in properties and settings.get("recognition_languages"):
+        fields["recognition_languages_json"] = settings["recognition_languages"]
+        origins["recognition_languages_json"] = "active VCE recognition languages in original order"
     if profile not in {"current", "nsrspec"}:
         raise ValueError(f"Unsupported observer profile: {profile}")
     if profile == "nsrspec":
@@ -381,24 +394,17 @@ def multipart_body(fields: dict[str, Any], video_path: Path, boundary: str, job_
     return b"".join(chunks)
 
 
-def get_listener_pids() -> list[int]:
-    lsof = "/usr/sbin/lsof"
-    if not Path(lsof).exists():
-        return []
-    try:
-        result = subprocess.run(
-            [lsof, "-nP", "-tiTCP:7555", "-sTCP:LISTEN"],
-            capture_output=True, text=True, timeout=3, check=False,
-        )
-        pids = []
-        for token in result.stdout.split():
-            try:
-                pids.append(int(token))
-            except ValueError:
-                pass
-        return sorted(set(pids))
-    except Exception:
-        return []
+def get_listener_pids(api_url: str) -> list[int]:
+    endpoint = local_listener_endpoint(api_url)
+    return pids_listening(endpoint) if endpoint else []
+
+
+def listener_generation(api_url):
+    pids = get_listener_pids(api_url)
+    if len(pids) != 1:
+        return None
+    code, started, _ = capture(["/bin/ps", "-p", str(pids[0]), "-o", "lstart="])
+    return (pids[0], started.strip()) if code == 0 and started.strip() else None
 
 
 def process_snapshot(pids: list[int]) -> list[dict[str, Any]]:
@@ -589,6 +595,80 @@ def print_timing_summary(data: Any, http_status: int | None, request_wall_second
     print("Ветви пропуска:", json.dumps(skipped, ensure_ascii=False))
 
 
+def active_ui_settings(settings_url):
+    status, active = request_json(settings_url)
+    if status != 200 or not isinstance(active, dict):
+        raise RuntimeError(f"GET /api/v1/ui-settings не вернул настройки: HTTP {status}.")
+    return active
+
+
+def begin_backend_change(args, run_dir, state, active, desired):
+    missing = set(desired) - set(active)
+    if missing:
+        raise ValueError("API не объявляет требуемые настройки: " + ", ".join(sorted(missing)))
+    changes = {key: value for key, value in desired.items() if active[key] != value}
+    if not changes:
+        return active
+    # SET runtime_profile also writes its legacy boolean. Both must be reversible.
+    if "runtime_profile" in changes and "enable_mlx_whisper" in active:
+        if active["enable_mlx_whisper"] is not (active["runtime_profile"] == "mlx_parallel"):
+            raise ValueError("Исходные runtime_profile и enable_mlx_whisper конфликтуют.")
+        changes["enable_mlx_whisper"] = changes["runtime_profile"] == "mlx_parallel"
+    if desired.get("inference_backend") == "llama_cpp_metal":
+        valid_vlm = {"mlx-community/Qwen3-VL-8B-Instruct-4bit", "mlx-community/Qwen3-VL-4B-Instruct-4bit"}
+        if active.get("vlm_model") not in valid_vlm or active.get("text_llm_model") != "mlx-community/Qwen3.5-9B-MLX-4bit":
+            raise ValueError("Исходные селекторы моделей не поддерживают точное API-восстановление.")
+    owner = listener_generation(args.api_url)
+    if owner is None:
+        raise ValueError("Для смены настроек нужен однозначный локальный процесс VCE.")
+    original = {key: active[key] for key in changes}
+    write_json(run_dir / "settings_change_intent.json", {"original": original, "requested": changes, "owner": owner})
+    state.update(original=original, requested=changes, owner=owner, awaiting_change_receipt=True)
+    status, result = post_json(state["url"], changes)
+    state["awaiting_change_receipt"] = False
+    if status != 200 or not isinstance(result, dict) or not result.get("ok"):
+        raise RuntimeError(f"API не подтвердил временные настройки: HTTP {status}.")
+    return active_ui_settings(state["url"])
+
+
+def finish_backend_change(args, run_dir, state):
+    if "original" not in state:
+        write_json(run_dir / "settings_restore.json", {"status": "not_needed"})
+        return True
+    if state.get("awaiting_change_receipt"):
+        write_json(run_dir / "settings_restore.json", {"status": "held_unknown_settings"})
+        return False
+    if state["dispatched"] and not state["terminal"]:
+        write_json(run_dir / "settings_restore.json", {"status": "held_unknown_analysis", "job_id": state.get("job_id")})
+        return False
+
+    original, requested = state["original"], state["requested"]
+    try:
+        if listener_generation(args.api_url) != state["owner"]:
+            raise RuntimeError("Локальный экземпляр VCE сменился.")
+        active = active_ui_settings(state["url"])
+        restore = {}
+        for key, previous in original.items():
+            if key not in active or active[key] not in (previous, requested[key]):
+                raise RuntimeError(f"Значение {key} изменено другим клиентом.")
+            if active[key] != previous:
+                restore[key] = previous
+        if restore:
+            status, response = post_json(state["url"], restore)
+            if status != 200 or not isinstance(response, dict) or not response.get("ok"):
+                raise RuntimeError(f"API не подтвердил восстановление: HTTP {status}.")
+        after = active_ui_settings(state["url"])
+        if listener_generation(args.api_url) != state["owner"] or any(
+            key not in after or after[key] != value for key, value in original.items()
+        ):
+            raise RuntimeError("Не совпали значения API после восстановления.")
+        report = {"status": "restored", "keys": sorted(original)}
+    except (RuntimeError, OSError, ValueError) as error:
+        report = {"status": "unverified", "error": str(error)}
+    write_json(run_dir / "settings_restore.json", report)
+    return report["status"] == "restored"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", default=None, help="Путь к исходному видео.")
@@ -611,6 +691,8 @@ def main() -> int:
         if not args.restore_from:
             parser.error("--restore-settings-offline requires --restore-from")
         try:
+            if local_listener_endpoint(args.api_url) is None or get_listener_pids(args.api_url):
+                raise RuntimeError("Для офлайн-восстановления нужен остановленный локальный VCE.")
             report = restore_settings_file(Path(args.settings).expanduser(), Path(args.restore_from).expanduser())
             if args.restore_report:
                 write_json(Path(args.restore_report).expanduser(), report)
@@ -638,7 +720,7 @@ def main() -> int:
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = Path(args.out_root).expanduser() / f"run_{stamp}"
-    run_dir.mkdir(parents=True, exist_ok=False)
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
     print("Папка результатов:", run_dir)
 
     try:
@@ -650,27 +732,28 @@ def main() -> int:
         print("STOP: не удалось прочитать JSON настроек:", repr(exc))
         return 2
 
+    state = {"url": args.api_url.rstrip("/") + "/api/v1/ui-settings", "dispatched": False, "terminal": False}
+    try:
+        result = observe(args, video, settings_path, run_dir, settings, backend_settings, llama_runtime_info, state)
+    finally:
+        restored = finish_backend_change(args, run_dir, state)
+    if not restored:
+        print("STOP: исходные настройки не подтверждены. См. settings_restore.json.", file=sys.stderr)
+    return result if result else (0 if restored else 2)
+
+
+def observe(args, video, settings_path, run_dir, settings, backend_settings, llama_runtime_info, state):
     try:
         api_status, openapi = request_json(args.api_url.rstrip("/") + "/openapi.json")
         if api_status != 200 or not isinstance(openapi, dict):
             raise RuntimeError(f"OpenAPI HTTP {api_status}")
-        backend_status, backend_result = post_json(
-            args.api_url.rstrip("/") + "/api/v1/ui-settings",
-            backend_settings,
-        )
-        if backend_status != 200 or not isinstance(backend_result, dict) or not backend_result.get("ok"):
-            raise RuntimeError(
-                f"Не удалось применить backend settings для профиля {args.profile!r} через /api/v1/ui-settings: "
-                f"HTTP {backend_status}; {backend_result}"
-            )
-        settings.update(backend_settings)
-        active_status, active_settings = request_json(args.api_url.rstrip("/") + "/api/v1/ui-settings")
-        if active_status != 200 or not isinstance(active_settings, dict):
-            raise RuntimeError(
-                f"Не удалось получить активные настройки VCE: GET /api/v1/ui-settings вернул HTTP {active_status}. "
-                "Останавливаюсь, чтобы не запускать тест с неподтверждёнными настройками."
-            )
+        active_before = active_ui_settings(state["url"])
         properties, progress_template = get_form_schema(openapi)
+        candidate_fields, _ = resolve_form_fields({**active_before, **backend_settings}, properties, args.profile)
+        problems = validate_prompt_limits(candidate_fields, properties)
+        if problems:
+            raise RuntimeError("Передаваемые поля превышают ограничения API: " + "; ".join(problems))
+        active_settings = begin_backend_change(args, run_dir, state, active_before, backend_settings)
 
         # Save both sources locally for audit; neither file is uploaded to GitHub.
         write_json(run_dir / "local_settings_snapshot.json", settings)
@@ -718,12 +801,14 @@ def main() -> int:
         print("Видео ещё не отправлялось.")
         return 2
 
-    job_id = f"vceobs_{stamp}_{uuid.uuid4().hex[:8]}"
+    job_id = f"vceobs_{run_dir.name.removeprefix('run_')}_{uuid.uuid4().hex[:8]}"
+    state["job_id"] = job_id
+    requested_profile = fields.get("runtime_profile", active_settings.get("runtime_profile"))
     if "job_id" in properties:
         fields["job_id"] = job_id
     fields["video_file"] = "(attached)"
     write_json(run_dir / "request_settings.json", {
-        "note": "Локальная копия фактически отправленных полей. Настройки на диске не менялись. Длинные persisted prompt-поля не отправляются, чтобы не обходить лимиты API; активные значения сохранены в active_server_settings_snapshot.json.",
+        "note": "Локальная копия полей запроса. Изменения backend и их восстановление фиксируются отдельно. Запрос использует default API для опущенных промптов.",
         "settings_file": str(settings_path),
         "settings_sha256": sha256_file(settings_path),
         "field_origins": origins,
@@ -731,7 +816,7 @@ def main() -> int:
         "forced_overrides": NSRSPEC_REQUEST_OVERRIDES if args.profile == "nsrspec" else {},
         "backend_settings": backend_settings,
         "inference_backend": args.inference_backend,
-        "runtime_profile": "baseline_mps_sequential",
+        "runtime_profile": requested_profile,
         "job_id": job_id,
     })
     # Rebuild multipart separately so file bytes are not included in the JSON settings snapshot.
@@ -741,7 +826,7 @@ def main() -> int:
     body = multipart_body(fields_for_upload, video, boundary, job_id)
     log_path = find_log(args.server_log)
     log_offset = log_path.stat().st_size if log_path else 0
-    pids = get_listener_pids()
+    pids = get_listener_pids(args.api_url)
     video_duration = ffprobe_duration(video)
     started_at = now_iso()
     started_mono = time.monotonic()
@@ -792,25 +877,27 @@ def main() -> int:
 
     def post_request() -> None:
         response_state["request_start"] = now_iso()
-        request = urllib.request.Request(
-            args.api_url.rstrip("/") + "/api/v1/analyze",
-            data=body,
-            method="POST",
-            headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "Accept": "application/json",
-                "User-Agent": "VCE-observed-run/1.0",
-            },
-        )
         try:
-            with urllib.request.urlopen(request, timeout=6 * 60 * 60) as response:
+            request = urllib.request.Request(
+                args.api_url.rstrip("/") + "/api/v1/analyze",
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Accept": "application/json",
+                    "User-Agent": "VCE-observed-run/1.0",
+                },
+            )
+            try:
+                response = urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
                 response_state["http_status"] = response.status
                 response_state["body"] = response.read()
-        except urllib.error.HTTPError as exc:
-            response_state["http_status"] = exc.code
-            response_state["body"] = exc.read()
-        except Exception as exc:
-            response_state["error"] = repr(exc)
+            state["terminal"] = True
+        except Exception as error:
+            response_state["error"] = repr(error)
         finally:
             response_state["request_end"] = now_iso()
             response_state["done"] = True
@@ -820,19 +907,21 @@ def main() -> int:
     print(f"Size: {metadata['video_mib']} MiB; duration: {video_duration if video_duration is not None else 'unknown'} s")
     print(f"Server PID(s): {pids or 'not found by lsof'}")
     print(f"Server log: {log_path or 'not found; progress/resource monitoring still enabled'}")
-    print(f"Настройки сверены с GET /api/v1/ui-settings: inference_backend={args.inference_backend}; runtime_profile=baseline_mps_sequential.")
+    print(f"Настройки сверены с GET /api/v1/ui-settings: inference_backend={args.inference_backend}; runtime_profile={requested_profile}.")
     print("Длинные visual_user_prompt/summary_user_prompt не отправляются повторно; VCE использует активные сохранённые промпты.")
     print(f"Job ID: {job_id}")
-    print("Full audio + visual analysis and summary requested; this may take several minutes.")
+    print("Analyze request ready; see the exact stage settings in request_settings.json.")
     print("Do not restart the server or start another analysis while this run is active.\n")
 
     request_thread = threading.Thread(target=post_request, name="vce-analysis-request", daemon=True)
+    state["dispatched"] = True  # Thread may submit before the caller can observe its first instruction.
     request_thread.start()
     progress_path = run_dir / "progress_trace.jsonl"
     system_path = run_dir / "system_samples.jsonl"
     events_path = run_dir / "server_events.jsonl"
     offset = log_offset
     last_progress_key = None
+    last_progress_status = None
     last_memory_sample = 0.0
     sample_index = 0
     progress_url_value = progress_url(args.api_url, progress_template, job_id)
@@ -840,6 +929,9 @@ def main() -> int:
         while not response_state["done"]:
             observed = now_iso()
             elapsed = time.monotonic() - started_mono
+            if elapsed >= REQUEST_TIMEOUT:
+                response_state["error"] = "Request deadline expired; analysis completion is unknown."
+                break
             progress_status = None
             progress_data = None
             try:
@@ -854,7 +946,8 @@ def main() -> int:
                 "progress": progress_data,
             }
             append_jsonl(progress_path, snapshot)
-            if isinstance(progress_data, dict):
+            if progress_status == 200 and isinstance(progress_data, dict):
+                last_progress_status = progress_data.get("status")
                 key = json.dumps(progress_data, ensure_ascii=False, sort_keys=True, default=str)
                 if key != last_progress_key:
                     message = (
@@ -866,7 +959,7 @@ def main() -> int:
                     pct = progress_data.get("progress", progress_data.get("percent"))
                     print(f"[{elapsed:7.1f}s] progress={pct!s:>5} {message if message is not None else key[:240]}")
                     last_progress_key = key
-            pids_now = get_listener_pids()
+            pids_now = get_listener_pids(args.api_url)
             sample: dict[str, Any] = {
                 "observed_at": observed,
                 "elapsed_seconds": round(elapsed, 3),
@@ -903,17 +996,22 @@ def main() -> int:
     response_meta = response_data.get("meta") if isinstance(response_data, dict) else None
     if not isinstance(response_meta, dict):
         response_meta = {}
+    response_params = response_meta.get("params")
+    response_params = response_params if isinstance(response_params, dict) else {}
     write_json(run_dir / "response_summary.json", {
         "http_status": response_state["http_status"],
         "client_wall_seconds": round(elapsed_total, 3),
+        "request_outcome": "http_terminal" if state["terminal"] else "unknown",
         "request_start": response_state["request_start"],
         "request_end": response_state["request_end"],
         "transport_error": response_state["error"],
         "api_error_detail": response_data.get("detail") if isinstance(response_data, dict) else None,
         "text_llm_status": (response_data.get("text_llm") or {}).get("status") if isinstance(response_data, dict) and isinstance(response_data.get("text_llm"), dict) else None,
         "text_llm_error": (response_data.get("text_llm") or {}).get("error") if isinstance(response_data, dict) and isinstance(response_data.get("text_llm"), dict) else None,
-        "inference_backend": args.inference_backend,
-        "runtime_profile": "baseline_mps_sequential",
+        "requested_inference_backend": args.inference_backend,
+        "reported_inference_backend": response_params.get("inference_backend"),
+        "runtime_profile": response_meta.get("runtime_profile"),
+        "requested_runtime_profile": requested_profile,
         "video_scene_count": response_meta.get("scene_count"),
         "video_process_time": response_meta.get("process_time"),
     })
@@ -922,8 +1020,10 @@ def main() -> int:
         "client_wall_seconds": round(elapsed_total, 3),
         "http_status": response_state["http_status"],
         "transport_error": response_state["error"],
-        "inference_backend": args.inference_backend,
-        "runtime_profile": "baseline_mps_sequential",
+        "requested_inference_backend": args.inference_backend,
+        "reported_inference_backend": response_params.get("inference_backend"),
+        "runtime_profile": response_meta.get("runtime_profile"),
+        "requested_runtime_profile": requested_profile,
         "result_scene_count": response_meta.get("scene_count"),
         "result_process_time_seconds": response_meta.get("process_time"),
     })
@@ -937,7 +1037,7 @@ def main() -> int:
             except Exception:
                 continue
     server_event_lines = [str(item.get("line", "")) for item in events]
-    timings = save_timing_outputs(run_dir, response_data, server_event_lines)
+    save_timing_outputs(run_dir, response_data, server_event_lines)
     patterns = ("Traceback", "ERROR", "Exception", "VCE Whisper", "VCE MLX", "VCE runtime",
                 "PROFIL TEMPS", "scene_analysis", "summary", "OCR", "Metal", "RAM_MODE",
                 "KeyError", "too many values", "chargement VLM", "inference",
@@ -952,7 +1052,15 @@ def main() -> int:
         response_state["http_status"],
         response_data,
         [str(item.get("line", "")) for item in events],
+        fields_for_upload,
     )
+    if failure_verdict["code"] == "PASS":
+        if str(last_progress_status).strip().lower() in FAILED_STATUSES:
+            failure_verdict.update(code="INCOMPLETE_PROGRESS", error_text=last_progress_status)
+        elif response_params.get("inference_backend") != args.inference_backend:
+            failure_verdict.update(code="BACKEND_NOT_CONFIRMED", error_text="Backend in analysis response disagrees with the request.")
+        elif requested_profile != response_meta.get("runtime_profile"):
+            failure_verdict.update(code="RUNTIME_PROFILE_NOT_CONFIRMED", error_text="Runtime profile in response disagrees with the request.")
     write_json(run_dir / "runtime_verdict.json", failure_verdict)
     metadata["runtime_verdict"] = failure_verdict
     write_json(run_dir / "run_metadata.json", metadata)
@@ -964,7 +1072,7 @@ def main() -> int:
     print("\n=== Наблюдение завершено ===")
     print("Результаты сохранены локально:", run_dir)
     print("Файлы: response.json, stage_timings.json/csv, progress_trace.jsonl, system_samples.jsonl, server_events.jsonl, server_log_key_lines.txt, run_metadata.json; text_llm_raw.txt создаётся при ошибке JSON")
-    print("Публично ничего не загружалось. Backend settings временно применены через API; A/B orchestrator восстановит исходный settings JSON после обоих прогонов.")
+    print("Результаты локальные. Восстановление применённых настроек фиксируется в settings_restore.json.")
     if response_state["error"]:
         print("TRANSPORT_ERROR:", response_state["error"])
         return 3
@@ -978,7 +1086,7 @@ def main() -> int:
         else:
             print("Запрос завершился с ошибкой; response.json и диагностика сохранены.")
         return 3
-    print("PASS: API завершил запрос; Text LLM status не failed.")
+    print("PASS: ответ анализа и запрошенные этапы подтверждены.")
     return 0
 
 

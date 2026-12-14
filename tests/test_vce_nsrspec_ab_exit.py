@@ -21,17 +21,38 @@ class NSRComparisonExitTests(unittest.TestCase):
             (False, False, 0, 0, 0, 0, 0),
             (True, False, 0, 0, 0, 0, 1),
             (True, None, 0, 0, 0, 0, 1),
+            (True, "foreign_backend", 0, 0, 0, 0, 1),
+            (True, "foreign_run", 0, 0, 0, 0, 1),
+            (True, "restore_blocked", 0, 0, 0, 0, 1),
+            (True, "flat_legacy", 0, 0, 0, 0, 1),
             (None, None, 125, 125, 42, 0, 42),
             (True, True, 3, 0, 0, 1, 1),
         ):
             with self.subTest(first=first, second=second, preflight=preflight, diagnostic=diagnostic):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
-                    for name, value in (("run1_mlx_metal", first), ("run2_llama_cpp_metal", second)):
-                        if value is not None:
-                            path = root / name / "request_settings.json"
-                            path.parent.mkdir()
-                            path.write_text(json.dumps({"effective_fields": {"enable_ocr_cache": value}}))
+                    for name, backend, value in (
+                        ("run1_mlx_metal", "mlx_metal", first), ("run2_llama_cpp_metal", "llama_cpp_metal", second),
+                    ):
+                        if value is None:
+                            continue
+                        watchdog = root / name / "watchdog_fixture"
+                        observation = watchdog / "observed_runs" / "run_fixture"
+                        if value == "foreign_run":
+                            observation = root / "run_foreign"
+                        if value == "flat_legacy":
+                            observation = root / name
+                        observation.mkdir(parents=True)
+                        request = {"inference_backend": backend if value != "foreign_backend" else "mlx_metal",
+                                   "effective_fields": {"enable_ocr_cache": True if isinstance(value, str) else value}}
+                        (observation / "request_settings.json").write_text(json.dumps(request))
+                        status = "conflict" if value == "restore_blocked" else "restored"
+                        (observation / "settings_restore.json").write_text(json.dumps({"status": status}))
+                        if value != "flat_legacy":
+                            watchdog.mkdir(parents=True, exist_ok=True)
+                            (watchdog / "watchdog_summary.json").write_text(json.dumps({
+                                "runner_exit_code": 0, "observed_run_directory": str(observation),
+                            }))
                     env = dict(os.environ, PY=sys.executable, OUT_ROOT=tmp, VIDEO="fixture.mp4",
                                MTMD_INSTALLER_BLOB_SHA="fixture", MTMD_PREFLIGHT_EXIT=str(preflight),
                                RUN1_EXIT=str(stage1), RUN2_EXIT=str(stage2), RUN2_DIAGNOSTIC=str(diagnostic))

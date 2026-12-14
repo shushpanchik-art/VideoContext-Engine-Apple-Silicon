@@ -1,12 +1,13 @@
 #!/bin/bash
 # Deterministic NSR A/B: MLX/Metal baseline, then llama.cpp/Metal; Whisper remains PyTorch/MPS.
-# The private forensic bundle contains both passes and is uploaded only to Dropbox.
+# The private forensic bundle stays local unless an explicit upload is requested.
 set -Eeuo pipefail
+umask 077
 IFS=$'\n\t'
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${VCE_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
-VIDEO="${VCE_VIDEO:-$HOME/Downloads/NSR Specification/🔥 Новые модули NSR Specification автоматизация проектирования с ИИ 🔥.mp4}"
+VIDEO="${VCE_VIDEO:-}"
 APP="${VCE_APP:-/Applications/VideoContext Engine.app}"
 API="${VCE_API_URL:-http://127.0.0.1:7555}"
 OUT_PARENT="${VCE_OUT_PARENT:-$HOME/Downloads/VCE_forensic_runs_NSRSPEC_AB}"
@@ -34,12 +35,14 @@ PY="$ROOT/.venv/bin/python"
 OBSERVER="$ROOT/tools/bench/vce_observed_llama_cpp_run.py"
 
 MTMD_INSTALLER="$ROOT/tools/bench/install_vce_mtmd_loader_fix.py"
-MTMD_INSTALLER_BLOB_SHA="934739bd0b5f70dc26665adc115a181d365330e0"
+MTMD_INSTALLER_BLOB_SHA=""
 STAMP="$(date '+%Y%m%d_%H%M%S')"
 OUT_ROOT="$OUT_PARENT/$STAMP"
 ORIGINAL_API_SETTINGS="$OUT_ROOT/active_settings_before.json"
 DROPBOX_REMOTE="${VCE_DROPBOX_REMOTE:-}"
-DROPBOX_BASE="${VCE_DROPBOX_BASE:-20261104_224554_1f098d/VCE_forensic_runs_NSRSPEC_AB}"
+DROPBOX_BASE="${VCE_DROPBOX_BASE:-}"
+UPLOAD_PRIVATE="${VCE_UPLOAD_PRIVATE_REPORTS:-0}"
+UPLOAD_AUTHORIZED=0
 LLAMA_CPP_PINNED_COMMIT="1dd04befbaf1277853eb188cc4513d6089a931dd"
 VLM_HF_REPO_REVISION="f982a07559d4a2f6c8744d840bf6fccab30eea96"
 API_READY=0
@@ -49,167 +52,80 @@ UPLOAD_DONE=0
 RUN1_EXIT=99
 RUN2_EXIT=99
 RUN2_DIAGNOSTIC=0
-DROPBOX_AVAILABLE=0
 
-restore_settings() {
+verify_original_settings() {
   if [[ ! -f "$ORIGINAL_API_SETTINGS" ]]; then
     RESTORE_DONE=1
     RESTORE_STATUS="not_needed"
     return 0
   fi
-  if [[ ! -f "$SETTINGS" ]]; then
-    RESTORE_DONE=0
-    RESTORE_STATUS="failed"
-    note "Не найден локальный settings-файл для резервного восстановления: $SETTINGS"
-    return 1
-  fi
-  if [[ "$API_READY" != "1" ]]; then
-    note "API недоступен; восстанавливаю исходные настройки напрямую в локальном JSON."
-    if "$PY" "$OBSERVER" --restore-settings-offline --settings "$SETTINGS" --restore-from "$ORIGINAL_API_SETTINGS" --restore-report "$OUT_ROOT/settings_restore_report.json"; then
-      RESTORE_DONE=1
-      RESTORE_STATUS="restored_offline"
-      return 0
-    fi
-    RESTORE_DONE=0
-    RESTORE_STATUS="failed"
-    return 1
-  fi
-  note "Восстанавливаю исходные API-настройки (недопустимые старые GGUF в vlm_model/text_llm_model нормализуются в MLX)."
   if "$PY" - "$API" "$ORIGINAL_API_SETTINGS" "$OUT_ROOT/settings_restore_report.json" <<'PY'
 import json
 import sys
 import urllib.request
 from pathlib import Path
 
-api, source, report_path = sys.argv[1:]
-original = json.loads(Path(source).read_text(encoding="utf-8"))
-def request(method, path, body=None):
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-    headers = {"Accept": "application/json"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(api.rstrip("/") + path, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=20) as response:
-        return json.loads(response.read().decode("utf-8"))
-
-# Use the current API setting surface as the restore allowlist so newly added settings are included.
-current_before = request("GET", "/api/v1/ui-settings")
-read_only_keys = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "qwen35_text_stage_note"}
-payload = {key: value for key, value in original.items() if key in current_before and key not in read_only_keys}
-normalizations = {}
-valid_vlm = {
-    "mlx-community/Qwen3-VL-8B-Instruct-4bit",
-    "mlx-community/Qwen3-VL-4B-Instruct-4bit",
-}
-if "vlm_model" in payload and payload["vlm_model"] not in valid_vlm:
-    normalizations["vlm_model"] = {"original": payload["vlm_model"], "restored": "mlx-community/Qwen3-VL-8B-Instruct-4bit"}
-    payload["vlm_model"] = "mlx-community/Qwen3-VL-8B-Instruct-4bit"
-if "text_llm_model" in payload and payload["text_llm_model"] != "mlx-community/Qwen3.5-9B-MLX-4bit":
-    normalizations["text_llm_model"] = {"original": payload["text_llm_model"], "restored": "mlx-community/Qwen3.5-9B-MLX-4bit"}
-    payload["text_llm_model"] = "mlx-community/Qwen3.5-9B-MLX-4bit"
-
-if not payload:
-    raise SystemExit("No restorable backend settings were present in the original API snapshot.")
-post_result = request("POST", "/api/v1/ui-settings", payload)
-if not post_result.get("ok"):
-    raise SystemExit("Settings restore endpoint did not confirm success: " + repr(post_result))
-current = request("GET", "/api/v1/ui-settings")
-mismatches = {key: {"expected": value, "actual": current.get(key)} for key, value in payload.items() if current.get(key) != value}
-report = {
-    "status": "passed" if not mismatches else "failed",
-    "restored_keys": sorted(payload),
-    "normalizations": normalizations,
-    "mismatches": mismatches,
-}
+api, snapshot, report_path = sys.argv[1:]
+original = json.loads(Path(snapshot).read_bytes())
+dynamic = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "recognition_language_options", "qwen35_text_stage_note"}
+try:
+    with urllib.request.urlopen(api.rstrip("/") + "/api/v1/ui-settings", timeout=10) as response:
+        current = json.load(response)
+    mismatches = sorted(key for key, value in original.items()
+                        if key not in dynamic and (key not in current or current[key] != value))
+    report = {"status": "passed" if not mismatches else "unverified", "mismatched_keys": mismatches}
+except (OSError, ValueError, TypeError) as error:
+    report = {"status": "unverified", "error": str(error)}
 Path(report_path).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-print(json.dumps(report, ensure_ascii=False))
-if mismatches:
-    raise SystemExit("Settings restore verification failed.")
+raise SystemExit(0 if report["status"] == "passed" else 1)
 PY
   then
     RESTORE_DONE=1
     RESTORE_STATUS="passed"
-  else
-    note "API-восстановление не удалось; перехожу к резервному восстановлению локального JSON."
-    if "$PY" "$OBSERVER" --restore-settings-offline --settings "$SETTINGS" --restore-from "$ORIGINAL_API_SETTINGS" --restore-report "$OUT_ROOT/settings_restore_report.json"; then
-      RESTORE_DONE=1
-      RESTORE_STATUS="restored_offline"
-      return 0
-    fi
-    RESTORE_DONE=0
-    RESTORE_STATUS="failed"
-    return 1
+    return 0
   fi
-}
-
-capture_external_logs() {
-  local server_log="$HOME/Library/Logs/VideoContext Engine/server.log"
-  local report="$OUT_ROOT/external_log_capture.txt"
-  if [[ -f "$server_log" ]]; then
-    if /bin/cp -p "$server_log" "$OUT_ROOT/server.log"; then
-      printf "status=copied\nsource=%s\ndestination=%s\n" "$server_log" "$OUT_ROOT/server.log" > "$report"
-    else
-      printf "status=copy_failed\nsource=%s\n" "$server_log" > "$report"
-      note "Не удалось скопировать app server.log; продолжаю сбор остальных логов."
-    fi
-  else
-    printf "status=not_present\nsource=%s\n" "$server_log" > "$report"
-  fi
+  RESTORE_STATUS="unverified"
+  return 1
 }
 
 upload_forensic_bundle() {
   [[ "$UPLOAD_DONE" == "1" ]] && return 0
   [[ -d "$OUT_ROOT" ]] || return 0
-  mkdir -p "$OUT_PARENT" || return 1
-  (cd "$OUT_ROOT" && find . -type f ! -name "SHA256SUMS.txt" -exec shasum -a 256 {} + > SHA256SUMS.txt) || return 1
   local archive="$OUT_PARENT/VCE_NSRSPEC_AB_$STAMP.zip"
-  local file_count
-  file_count="$(find "$OUT_ROOT" -type f ! -name "SHA256SUMS.txt" | wc -l | tr -d ' ')"
-  if [[ "$file_count" -eq 0 ]]; then
-    note "OUT_ROOT пуст; архив не создаю, upload отменён."
+  local staging
+  staging="$(mktemp -d "$OUT_PARENT/.vce-forensics.XXXXXXXX")" || return 1
+  if ! (
+    trap 'rm -rf "$staging"' EXIT
+    local copy="$staging/$STAMP"
+    /usr/bin/ditto "$OUT_ROOT" "$copy" || exit 1
+    if [[ -z "$(find "$copy" -type f ! -name 'SHA256SUMS.txt' -print -quit)" ]]; then
+      note "Нет файлов для forensic ZIP."
+      exit 1
+    fi
+    (cd "$copy" && find . -type f ! -name "SHA256SUMS.txt" -exec shasum -a 256 {} + > SHA256SUMS.txt) || exit 1
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$copy" "$staging/report.zip" || exit 1
+    /bin/ln "$staging/report.zip" "$archive" || exit 1
+  ); then
     return 1
   fi
-
-  /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$OUT_ROOT" "$archive" || return 1
-  local local_size
-  local_size="$(stat -f "%z" "$archive")" || return 1
-  if [[ "$DROPBOX_AVAILABLE" != "1" ]]; then
-    note "Dropbox недоступен или не настроен; forensic ZIP сохранён локально: $archive"
+  if [[ "$UPLOAD_AUTHORIZED" != "1" ]]; then
+    note "Приватный forensic ZIP сохранён локально: $archive"
     UPLOAD_DONE=1
     return 0
   fi
-  if [[ -z "$DROPBOX_REMOTE" ]]; then
-    local remotes
-    remotes="$(rclone listremotes 2>/dev/null || true)"
-    if printf "%s\n" "$remotes" | grep -Fxq "vce-dropbox:"; then
-      DROPBOX_REMOTE="vce-dropbox"
-    elif printf "%s\n" "$remotes" | grep -Fxq "dropbox:"; then
-      DROPBOX_REMOTE="dropbox"
-    else
-      note "Dropbox remote не найден; ZIP сохранён локально: $archive"
-      return 1
-    fi
-  fi
-  local remote_type
-  remote_type="$(rclone config show "$DROPBOX_REMOTE" 2>/dev/null | awk -F " = " '$1 == "type" {print $2; exit}')"
-  if [[ "$remote_type" != "dropbox" ]]; then
-    note "Remote $DROPBOX_REMOTE не подтверждён как Dropbox; ZIP сохранён локально: $archive"
-    return 1
-  fi
+  # Re-read the remote bytes. Equal file sizes do not establish integrity.
   local destination="$DROPBOX_REMOTE:$DROPBOX_BASE"
   local remote_file="$destination/$(basename "$archive")"
-  rclone mkdir "$destination" || return 1
-  note "Загружаю полный forensic ZIP в Dropbox: $remote_file"
-  rclone copyto "$archive" "$remote_file" --progress || return 1
-  local remote_json remote_size
-  remote_json="$(rclone size "$remote_file" --json)" || return 1
-  remote_size="$(printf "%s" "$remote_json" | sed -nE "s/.*\"bytes\"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p")"
-  if [[ -z "$remote_size" || "$remote_size" != "$local_size" ]]; then
-    note "Dropbox size mismatch: local=$local_size remote=${remote_size:-unknown}; ZIP сохранён: $archive"
+  local local_sha remote_sha
+  local_sha="$(shasum -a 256 "$archive" | awk '{print $1}')" || return 1
+  rclone copyto "$archive" "$remote_file" --immutable --progress || return 1
+  remote_sha="$(rclone cat "$remote_file" | shasum -a 256 | awk '{print $1}')" || return 1
+  if [[ ! "$local_sha" =~ ^[0-9a-f]{64}$ || "$remote_sha" != "$local_sha" ]]; then
+    note "Контрольная сумма Dropbox не совпала; локальный ZIP сохранён: $archive"
     return 1
   fi
   UPLOAD_DONE=1
-  printf "DROPBOX_UPLOAD=SUCCESS\nDROPBOX_REMOTE=%s\nDROPBOX_PATH=%s\nDROPBOX_SIZE=%s\n" "$DROPBOX_REMOTE" "$remote_file" "$remote_size"
+  printf 'DROPBOX_UPLOAD=SUCCESS\nDROPBOX_PATH=%s\nDROPBOX_SHA256=%s\n' "$remote_file" "$remote_sha"
 }
 
 finish() {
@@ -219,31 +135,32 @@ finish() {
   trap - EXIT
   if [[ "$RESTORE_DONE" != "1" ]]; then
     set +e
-    restore_settings
+    verify_original_settings
     restore_status=$?
     set -e
     if [[ "$restore_status" -ne 0 ]]; then
-      RESTORE_STATUS="failed"
-      note "Не удалось подтвердить восстановление API settings; сбор логов и Dropbox upload всё равно продолжаются."
+      note "Настройки не подтверждены через живой API; файлы VCE не перезаписываются."
       if [[ "$status" -eq 0 ]]; then status=2; fi
     fi
   fi
   if [[ -d "$OUT_ROOT" ]]; then
-    capture_external_logs || true
-    printf "launcher_exit_code=%s\\nsettings_restore_status=%s\\nvideo_path=%s\\ndropbox_target=%s:%s\\ndropbox_upload=attempted_by_exit_trap\\n" "$status" "$RESTORE_STATUS" "$VIDEO" "$DROPBOX_REMOTE" "$DROPBOX_BASE" > "$OUT_ROOT/finalization_status.txt" || true
+    printf 'analysis_exit_code=%s\nsettings_restore_status=%s\nvideo_path=%s\nprivate_upload_requested=%s\n' "$status" "$RESTORE_STATUS" "$VIDEO" "$UPLOAD_PRIVATE" > "$OUT_ROOT/finalization_status.txt" || true
     set +e
     upload_forensic_bundle
     upload_status=$?
     set -e
     if [[ "$upload_status" -ne 0 ]]; then
-      note "Не удалось завершить ZIP/Dropbox upload; исходные forensic-файлы остались локально в $OUT_ROOT."
+      note "Не удалось завершить ZIP или подтверждение отправки; исходные файлы остались в $OUT_ROOT."
+      if [[ "$status" -eq 0 ]]; then status=2; fi
     fi
   fi
   exit "$status"
 }
+mkdir -p "$OUT_PARENT"
+mkdir "$OUT_ROOT" || fail "Каталог запуска уже существует: $OUT_ROOT"
 trap finish EXIT
-
-mkdir -p "$OUT_ROOT"
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 exec > >(tee -a "$OUT_ROOT/launcher.log") 2>&1
 
 if [[ -n "${VCE_PREFLIGHT_LOG:-}" && -f "$VCE_PREFLIGHT_LOG" ]]; then
@@ -259,46 +176,45 @@ fi
 command -v curl >/dev/null 2>&1 || fail "Не найден curl."
 command -v git >/dev/null 2>&1 || fail "Не найден git."
 command -v ffprobe >/dev/null 2>&1 || fail "Не найден ffprobe. Установи FFmpeg."
-if command -v rclone >/dev/null 2>&1; then
-  if [[ -z "$DROPBOX_REMOTE" ]]; then
-    REMOTES="$(rclone listremotes 2>/dev/null || true)"
-    if printf '%s\n' "$REMOTES" | grep -Fxq 'vce-dropbox:'; then
-      DROPBOX_REMOTE='vce-dropbox'
-    elif printf '%s\n' "$REMOTES" | grep -Fxq 'dropbox:'; then
-      DROPBOX_REMOTE='dropbox'
-    fi
-  fi
-  if [[ -n "$DROPBOX_REMOTE" ]]; then
-    REMOTE_TYPE="$(rclone config show "$DROPBOX_REMOTE" 2>/dev/null | awk -F ' = ' '$1 == "type" {print $2; exit}')"
-    if [[ "$REMOTE_TYPE" == "dropbox" ]]; then
-      DROPBOX_AVAILABLE=1
-      note "Dropbox upload доступен через $DROPBOX_REMOTE."
-    else
-      note "Remote $DROPBOX_REMOTE не является Dropbox; будет создан локальный ZIP."
-      DROPBOX_REMOTE=""
-    fi
-  else
-    note "Dropbox remote не найден; будет создан локальный ZIP."
-  fi
-else
-  note "rclone не установлен; Dropbox upload отключён, будет создан локальный ZIP."
+if [[ "$UPLOAD_PRIVATE" == "1" ]]; then
+  [[ -n "$DROPBOX_REMOTE" && -n "$DROPBOX_BASE" ]] ||
+    fail "Для отправки приватного архива укажите VCE_DROPBOX_REMOTE и VCE_DROPBOX_BASE."
+  command -v rclone >/dev/null 2>&1 || fail "Запрошена отправка, но rclone не установлен."
+  [[ "$(rclone config show "$DROPBOX_REMOTE" 2>/dev/null | awk -F ' = ' '$1 == "type" {print $2; exit}')" == dropbox ]] ||
+    fail "Запрошенный remote не подтверждён как Dropbox."
+  UPLOAD_AUTHORIZED=1
 fi
 
 note "Использую MTMD installer из проверяемого checkout."
 [[ -f "$MTMD_INSTALLER" ]] || fail "Не найден MTMD installer: $MTMD_INSTALLER"
-[[ "$(git -C "$ROOT" hash-object "$MTMD_INSTALLER")" == "$MTMD_INSTALLER_BLOB_SHA" ]] || fail "Не прошла проверка целостности MTMD installer."
+MTMD_INSTALLER_BLOB_SHA="$(git -C "$ROOT" rev-parse HEAD:tools/bench/install_vce_mtmd_loader_fix.py)" ||
+  fail "MTMD installer отсутствует в закреплённом checkout."
+[[ "$(git -C "$ROOT" hash-object --no-filters "$MTMD_INSTALLER")" == "$MTMD_INSTALLER_BLOB_SHA" ]] ||
+  fail "Рабочий MTMD installer отличается от Git."
+[[ ! -d "$APP/Contents/Resources/runtime" ]] || fail "A/B требует отдельного проверенного legacy-окружения; signed runtime не меняется."
+RESOLVER="$APP/Contents/Resources/start_server.command"
+[[ -f "$RESOLVER" ]] &&
+  /usr/bin/grep -Fq -- '${1:-}" == "--resolve-project"' "$RESOLVER" &&
+  [[ "$(/bin/bash "$RESOLVER" --resolve-project)" == "$ROOT" ]] ||
+  fail "Выбранное приложение использует другой checkout."
 WATCHDOG="$ROOT/tools/bench/vce_runtime_watchdog.py"
 [[ -f "$WATCHDOG" ]] || fail "Не найден watchdog в checkout: $WATCHDOG"
 [[ -f "$ROOT/tools/bench/vce_observed_llama_cpp_run.py" ]] || fail "Не найден observer: $ROOT/tools/bench/vce_observed_llama_cpp_run.py"
 
-# Install the .pth hook only while the app/API is fully stopped. Download and
-# verify the pinned tools first, so a broken checksum is reported before app-state checks.
-API_PIDS="$(/usr/sbin/lsof -nP -tiTCP:7555 -sTCP:LISTEN 2>/dev/null || true)"
+# The .pth hook is installed only for a stopped local app and its specified API.
+if [[ "$API" =~ ^http://(127[.]0[.]0[.]1|localhost)(:([0-9]{1,5}))?/?$ ]]; then
+  API_PORT="${BASH_REMATCH[3]:-80}"
+else
+  fail "Укажите локальный HTTP API на 127.0.0.1 или localhost."
+fi
+(( 10#$API_PORT >= 1 && 10#$API_PORT <= 65535 )) || fail "Недопустимый порт API."
+API="${API%/}"
+API_PIDS="$(/usr/sbin/lsof -nP -tiTCP:"$API_PORT" -sTCP:LISTEN 2>/dev/null || true)"
 APP_PIDS="$(/usr/bin/pgrep -f "$APP/Contents/MacOS/" 2>/dev/null || true)"
 if [[ -n "$API_PIDS" || -n "$APP_PIDS" ]] || curl -fsS --max-time 2 "$API/openapi.json" >/dev/null 2>&1; then
   printf 'API listener PID(s): %s\n' "${API_PIDS:-не обнаружены}"
   printf 'VideoContext Engine PID(s): %s\n' "${APP_PIDS:-не обнаружены}"
-  fail "VideoContext Engine ещё работает. Заверши приложение через VideoContext Engine → Quit (⌘Q), дождись закрытия API на порту 7555 и запусти команду снова. Нельзя подключить .pth-хук к уже работающему Python-процессу."
+  fail "VideoContext Engine ещё работает. Заверши приложение через VideoContext Engine → Quit (⌘Q), дождись закрытия API на порту $API_PORT и запусти команду снова. Нельзя подключить .pth-хук к уже работающему Python-процессу."
 fi
 
 note "Ставлю venv-scoped mtmd resolver hook до запуска API."
@@ -601,6 +517,29 @@ run_backend() {
   "$PY" "$WATCHDOG" --video "$VIDEO" --settings "$SETTINGS" --runner "$OBSERVER" --api-url "$API" --out-root "$pass_dir" --interval 1.0 --inference-backend "$backend" --observer-profile nsrspec --powermetrics --vmmap --sample-stacks
 }
 
+first_pass_ended() {
+  "$PY" - "$OUT_ROOT/run1_mlx_metal" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+summaries = list(Path(sys.argv[1]).glob("watchdog_*/watchdog_summary.json"))
+if len(summaries) != 1:
+    raise SystemExit(1)
+try:
+    watchdog = json.loads(summaries[0].read_bytes())
+    observed = Path(watchdog["observed_run_directory"]).resolve(strict=True)
+    if observed.parent != summaries[0].parent.resolve() / "observed_runs":
+        raise ValueError("foreign observation")
+    receipt = json.loads((observed / "response_summary.json").read_bytes())
+    restore = json.loads((observed / "settings_restore.json").read_bytes())
+    settled = receipt["request_outcome"] == "http_terminal" and restore["status"] in {"restored", "not_needed"}
+except (OSError, ValueError, KeyError, TypeError):
+    settled = False
+raise SystemExit(0 if settled else 1)
+PY
+}
+
 if [[ "$MTMD_PREFLIGHT_EXIT" -ne 0 ]]; then
   RUN1_EXIT=125
   RUN2_EXIT=125
@@ -613,9 +552,9 @@ else
   set -e
   printf 'RUN1_MLX_METAL_EXIT=%s\n' "$RUN1_EXIT"
 
-  if [[ "$RUN1_EXIT" -ne 0 && "$DIAGNOSTIC_LLAMA_CPP" != "1" ]]; then
+  if [[ "$RUN1_EXIT" -ne 0 ]] && { [[ "$DIAGNOSTIC_LLAMA_CPP" != "1" ]] || ! first_pass_ended; }; then
     RUN2_EXIT=125
-    note "Прогон 1 MLX baseline завершился ошибкой; llama.cpp пропущен. Для независимой диагностики используй --diagnostic-llama-cpp."
+    note "Прогон 1 MLX baseline завершился ошибкой; llama.cpp пропущен. Диагностический запуск возможен только после подтверждённого завершения первого."
   else
     if [[ "$RUN1_EXIT" -ne 0 ]]; then
       RUN2_DIAGNOSTIC=1
@@ -630,10 +569,9 @@ else
   fi
 fi
 
-# Restore even if either analysis failed; the trap retries restoration on an early exit.
-restore_settings || fail "Не удалось восстановить исходные API-настройки. Проверь settings_restore_report.json и videocontext_settings.json."
-
-note "Упаковка и Dropbox upload выполняются в EXIT-trap при любом коде завершения."
+# Each observer restores its own fields. This outer check makes no writes.
+verify_original_settings || fail "Живое восстановление не подтверждено. Проверь settings_restore_report.json."
+note "Приватный архив будет сохранён при завершении."
 
 "$PY" - "$OUT_ROOT/ab_summary.json" "$RUN1_EXIT" "$RUN2_EXIT" "$MTMD_INSTALLER_BLOB_SHA" "$MTMD_PREFLIGHT_EXIT" "$VIDEO" "$RUN2_DIAGNOSTIC" "$OUT_ROOT/run1_mlx_metal" "$OUT_ROOT/run2_llama_cpp_metal" <<'PY'
 import json
@@ -646,17 +584,28 @@ run1_exit = int(run1)
 run2_exit = int(run2)
 preflight_exit_code = int(preflight_exit)
 diagnostic_only = bool(int(diagnostic_flag))
-def read_ocr_cache_enabled(run_dir):
+def read_ocr_cache_enabled(run_dir, backend):
+    root = Path(run_dir).resolve()
+    summaries = list(root.glob("watchdog_*/watchdog_summary.json"))
+    if len(summaries) != 1:
+        return None
     try:
-        request = json.loads((Path(run_dir) / "request_settings.json").read_text(encoding="utf-8"))
-        fields = request.get("effective_fields", {})
-        value = fields.get("enable_ocr_cache") if isinstance(fields, dict) else None
-        return value if isinstance(value, bool) else None
-    except Exception:
+        watchdog = json.loads(summaries[0].read_bytes())
+        observation = Path(watchdog["observed_run_directory"]).resolve(strict=True)
+        if (observation.parent != summaries[0].parent.resolve() / "observed_runs"
+                or not observation.name.startswith("run_") or watchdog["runner_exit_code"] != 0):
+            return None
+        request = json.loads((observation / "request_settings.json").read_bytes())
+        restore = json.loads((observation / "settings_restore.json").read_bytes())
+        if request.get("inference_backend") != backend or restore.get("status") not in {"restored", "not_needed"}:
+            return None
+        value = request["effective_fields"]["enable_ocr_cache"]
+        return value if type(value) is bool else None
+    except (OSError, ValueError, TypeError, KeyError):
         return None
 
-ocr_cache_run1 = read_ocr_cache_enabled(run1_dir)
-ocr_cache_run2 = read_ocr_cache_enabled(run2_dir)
+ocr_cache_run1 = read_ocr_cache_enabled(run1_dir, "mlx_metal")
+ocr_cache_run2 = read_ocr_cache_enabled(run2_dir, "llama_cpp_metal")
 ocr_cache_values_match = ocr_cache_run1 is not None and ocr_cache_run1 == ocr_cache_run2
 if preflight_exit_code != 0:
     run2_skipped_reason = "MTMD real-model preflight failed; neither analysis pass was submitted."

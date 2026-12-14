@@ -265,7 +265,6 @@ def _score_record(record: dict[str, Any]) -> dict[str, Any]:
     cer = char_edits / len(ref_chars) if ref_chars else None
 
     expected_terms = record["expected_terms"]
-    normalized_hypothesis = normalize_text(hypothesis)
     found_terms = [term for term in expected_terms if _contains_expected_term(hypothesis, term)]
     missing_terms = [term for term in expected_terms if term not in found_terms]
     term_recall = len(found_terms) / len(expected_terms) if expected_terms else None

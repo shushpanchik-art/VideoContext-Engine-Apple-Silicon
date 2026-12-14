@@ -2,22 +2,20 @@
 
 ## Запуск одной командой
 
-После установки проекта в `~/VideoContext-Engine` и первого открытия приложения укажите путь к видео через `VCE_VIDEO_PATH` и скопируйте команду в Terminal. Launcher загружает с GitHub сжатый Python runner, распаковывает его во временный файл и удаляет после выполнения:
+Запусти команду из проверенной копии репозитория. Launcher использует Python и runner из локальной установки и передаёт аргументы этому runner.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engine-Apple-Silicon/main/scripts/run_vce_full_profile_benchmark.command | VCE_VIDEO_PATH="$HOME/Downloads/video.mp4" /bin/bash
+bash scripts/run_vce_full_profile_benchmark.command --video "$HOME/Downloads/video.mp4" --dry-run --baseline-only
 ```
 
-Путь к исходному файлу можно изменить, не редактируя скрипт. Если `VCE_VIDEO_PATH` не задан, используется `~/Downloads/video.mp4`.
-
-Скрипт сам пытается открыть `/Applications/VideoContext Engine.app`, если API `127.0.0.1:7555` ещё не запущен. При нестандартном каталоге установки можно задать `VCE_PROJECT_DIR`; дополнительные аргументы передаются runner, например `--dry-run` или `--no-combined`.
+Убери `--dry-run` после проверки плана, чтобы провести замер. По умолчанию путь к видео берётся из `VCE_VIDEO_PATH` либо `~/Downloads/video.mp4`. Поддерживаются `--api-url`, `--no-combined`, `VCE_PROJECT_DIR` и `VCE_BENCH_PYTHON`. Dry run обращается к активному локальному API и проверяет настройки без отправки видео.
 
 ## Порядок прогонов
 
-1. **Baseline:** Qwen3-VL-8B 4-bit, Whisper large, полный режим, `scene_threshold=0.15`, `min_scene_duration=1.5`, `max_scene_duration=20`, один кадр/сцену, Apple Vision OCR, аудио-признаки, word timestamps и Qwen3.5 post-processing. FFmpeg/Tesseract OCR включается только при подтверждённой поддержке в текущем локальном API; интервал 5 секунд, три CPU workers.
+1. **Baseline (`baseline_mps_sequential`):** Qwen3-VL-8B 4-bit, Whisper large, полный режим, `scene_threshold=0.15`, `min_scene_duration=1.5`, `max_scene_duration=20`, один кадр/сцену, Apple Vision OCR, аудио-признаки, word timestamps и Qwen3.5 post-processing. FFmpeg/Tesseract OCR включается только при подтверждённой поддержке в текущем локальном API; интервал 5 секунд, три CPU workers.
 2. **Адаптивные keyframes:** включается чекбокс и задаётся верхний предел 2 кадра, иначе feature при baseline `keyframes_per_scene=1` не имел бы пространства для изменения.
 3. **OCR cache:** включается кэш Apple Vision OCR.
-4. **MLX Whisper flag:** включается одноимённый флаг, отдельно сохраняется диагностическая оговорка о реализации текущего runtime.
+4. **MLX Whisper:** запрашивается профиль `mlx_parallel`. Раннер сохраняет устройство и backend из фактического ответа.
 5. **Fast scene detection:** включается выборка для scene detection с частотой один кадр/сек.
 6. **All experimental:** все четыре экспериментальные функции включаются вместе для проверки их совокупного эффекта.
 
@@ -29,17 +27,17 @@ curl -fsSL https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engin
 
 - общее wall time и VCE `process_time`;
 - scene detection, загрузку/инференс Whisper и VLM, Apple Vision OCR, FFmpeg/Tesseract OCR, Qwen3.5 post-processing;
-- CPU Whisper ↔ MLX/Metal VLM overlap, keyframe prefetch worker/wait;
+- перекрытие Whisper и VLM из телеметрии движка, keyframe prefetch worker/wait;
 - PID дерева процесса VCE, `%CPU`, RSS и memory pressure;
 - доступные GPU power/residency samples через `powermetrics`.
 
 GPU samples от `powermetrics` относятся ко всей системе, не к PID VCE. Поддержка `powermetrics` зависит от прав macOS; при отсутствии разрешений скрипт фиксирует, что sampler недоступен. Никакие GPU данные не будут выдаваться как per-kernel attribution.
 
-## Важная особенность текущего кода v3.19
+## Устройства и статус прогона
 
-Несмотря на старую подпись поля `whisper_acceleration` в UI и описание экспериментального переключателя, текущий runtime явно возвращает CPU в `resolve_whisper_device()` и создаёт `_VCEWhisperMLXCPU` в `load_whisper_model()`. Вызов Whisper закрепляется на `mx.cpu`. `enable_mlx_whisper` выполняет preflight-валидацию совместимости модели, но не выбирает между MPS и MLX: текущий путь уже MLX CPU и при выключенном флаге. Поэтому это измерение проверяет фактическое влияние validation flag, но не сравнивает PyTorch MPS с MLX Whisper.
+`baseline_mps_sequential` выполняет PyTorch Whisper перед VLM с выбором устройства MPS или CPU. `mlx_parallel` запрашивает другую схему исполнения. Устройство Whisper, фактический inference backend и доступные поля VLM и Text LLM берутся из ответа. Apple Vision не раскрывает аппаратный путь CPU/GPU/ANE через этот API.
 
-Qwen3-VL и Qwen3.5 запускаются через MLX/Metal GPU worker. `configured_device=Device(gpu)`, GPU stream smoke-test и `powermetrics` — свидетельства конфигурации и системной активности, но не доказательство выполнения каждого оператора модели на GPU. Apple Vision не раскрывает в текущем API аппаратный путь CPU/GPU/ANE; отчёт честно помечает его как неизвестный.
+Нужны согласованные непустые сцены и подтверждение запрошенных этапов. Частичные результаты остаются в отчёте со статусом ошибки. При неизвестном исходе сетевого запроса остальные профили пропускаются.
 
 VLM resolution выбирается по объёму unified memory: 1280 px при 32 GiB и выше, 768 px на системах с меньшим объёмом. Это сочетает опубликованный профиль 1280 px для чтения экранного текста с текущим консервативным safe default 768 px для меньшей unified memory. Для пользовательских слайдов OCR Apple Vision продолжает получать исходный кадр независимо от уменьшения изображения для VLM.
 
@@ -57,36 +55,10 @@ VLM resolution выбирается по объёму unified memory: 1280 px п
 
 Без размеченного эталонного транскрипта нельзя вычислить WER/CER. Количество распознанных слов и сцен показываются только как coverage proxies, а не оценка точности.
 
+## Изолирующие диагностические режимы
 
-## Launcher compatibility guard (2026-11-04)
+- `VCE_BENCH_ONLY_BASELINE=1` эквивалентен `--baseline-only`.
+- `VCE_BENCH_SKIP_AUDIO=1` отключает аудиовход, аудиопризнаки и word timestamps для запроса.
+- `VCE_BENCH_ONLY_BASELINE=1 VCE_BENCH_WHISPER_ONLY=1` оставляет Whisper, аудиопризнаки и word timestamps. VLM, OCR, сводка и Text LLM отключаются.
 
-The one-command launcher now downloads a small patch helper alongside the compressed runner. It normalizes the argument passed to `jsonl_append()` with `pathlib.Path` before the JSONL writer calls `.open()`. This addresses the observed runner-side `AttributeError: 'str' object has no attribute 'open'` and restores progress/error telemetry collection. The patch is applied only to the temporary unpacked runner; it does not edit the installed VCE runtime or user settings.
-
-This is deliberately separate from engine-native crashes. A Python `SIGSEGV` in Apple `libBNNS.dylib` is outside Python exception handling and cannot be repaired by the benchmark launcher. Treat a runner error and a VCE process crash as distinct events; use the macOS crash report and server log to isolate the native backend.
-
-
-### Isolated crash-diagnostic switches
-
-The launcher supports two opt-in environment variables for a controlled one-profile diagnostic:
-
-- `VCE_BENCH_ONLY_BASELINE=1` limits the plan to the baseline profile.
-- `VCE_BENCH_SKIP_AUDIO=1` sets `skip_audio=true`, disables audio features, and disables word timestamps for that request. This bypasses Whisper inference while leaving the visual/VLM/OCR path enabled.
-
-These switches are applied only to the in-memory request fields. They do not persist settings or rewrite local configuration. This diagnostic is not a performance or accuracy benchmark. Comparing the result with a normal run can help isolate whether a native crash is associated with the audio/Whisper path; a successful run alone does not prove causation.
-
-
-### Whisper-preserving crash isolation
-
-Use `VCE_BENCH_ONLY_BASELINE=1 VCE_BENCH_WHISPER_ONLY=1` for a single baseline request that keeps Whisper enabled, preserves word timestamps and audio features, and selects API mode `whisper_ocr`. The diagnostic disables Qwen3-VL, Apple Vision OCR, FFmpeg/Tesseract OCR, and Qwen3.5 post-processing for that request only. It does not change persisted settings. This is an isolation run, not a quality/performance comparison.
-
-
-### Immutable source pin
-
-The one-command launcher pins the runner and patch-helper downloads to commit `9579f659d7543dadcb795dd82187d4ab5573608c` rather than the mutable `main` branch. This prevents a cached `raw.githubusercontent.com/.../main` response from silently mixing an old helper with a new launcher. It also prints the pinned source revision and helper URL before applying the patch.
-
-
-### Progress-trace routing fix (2026-11-04)
-
-The second diagnostic run proved that Whisper completed successfully: four MLX Whisper chunks were transcribed, the detected language was Russian, total Whisper inference was 185.99 seconds, and the VCE analyze endpoint returned HTTP 200. The benchmark runner then failed when it passed the API endpoint string `/api/v1/progress/<job_id>` into the local JSONL writer.
-
-Patch v2 now detects that API-route value at the JSONL writer boundary and writes the snapshot to the per-profile local file `<run_root>/<index>_<profile>/progress_trace.jsonl`. It uses the active `run_root`, profile key, and index from the caller frame. This does not modify the endpoint used for network polling. Regression tests cover the API-route collision, ordinary string paths, baseline-only mode, Whisper-preserving mode, and patch idempotence.
+Диагностические переключатели применяются к форме запроса. Исторический сжатый runner и его launcher доступны в истории Git соответствующей ревизии.

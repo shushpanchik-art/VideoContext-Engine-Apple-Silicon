@@ -12,7 +12,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 
-DEFAULT_SETTINGS = Path.home() / "VideoContext-Engine/videocontext_settings.json"
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SETTINGS = Path.home() / "Library/Application Support/VideoContext Engine/settings.json"
+DEFAULT_RUNNER = Path(__file__).with_name("vce_observed_llama_cpp_run.py")
 DEFAULT_OUTPUT = Path.home() / "Downloads/VCE_watchdog_runs"
 EVIDENCE_MARKERS = ("[VCE runtime]", "[VCE MLX]", "[VCE MLX TRACE]", "[VCE Whisper]", "[llama.cpp/Metal", "ggml_metal", "offloaded", "mtmd_get_video_config", "Device(cpu", "Device(gpu", "mlx-whisper", "metal_smoke_test", "Metal", "MPSGraph", "CoreML", "tesseract", "ffmpeg", "Qwen", "Traceback", "KeyError", "Exception", "ERROR", "generation_stream")
 
@@ -227,6 +229,14 @@ def load_json(path: Path) -> Any:
         return None
 
 
+def gpu_activity(stdout: str) -> tuple[list[float], list[float]]:
+    power = re.findall(r"(?im)^\s*GPU Power:\s*(\d+(?:\.\d+)?)\s*(mW|W)\b", stdout)
+    residency = re.findall(r"(?im)^\s*GPU (?:HW )?active residency:\s*(\d+(?:\.\d+)?)\s*%", stdout)
+    watts = [float(value) * (.001 if unit.casefold() == "mw" else 1) for value, unit in power]
+    percentages = [float(value) for value in residency if 0 <= float(value) <= 100]
+    return watts, percentages
+
+
 def runtime_verdict(observed_dir: Path | None, console_path: Path, mappings_path: Path, power_path: Path) -> dict[str, Any]:
     timings = load_json(observed_dir / "stage_timings.json") if observed_dir else {}
     timings = timings if isinstance(timings, dict) else {}
@@ -339,7 +349,9 @@ def runtime_verdict(observed_dir: Path | None, console_path: Path, mappings_path
                     power_records.append(obj)
             except Exception:
                 pass
-    power_text = "\n".join(str(x.get("stdout", "")) + "\n" + str(x.get("stderr", "")) for x in power_records)
+    power_text = "\n".join(str(sample.get("stdout", "")) for sample in power_records)
+    watts, residency = gpu_activity(power_text)
+    activity_measured = any(value > 0 for value in (*watts, *residency))
     gpu_stream_setup = bool(re.search(r"Applied GPU-aware|generation_stream.*Device\(gpu", app_text, re.I))
     # A generic "[VCE runtime]" prefix is emitted by both MLX and llama.cpp; it is not MLX proof.
     mlx_reported = bool(
@@ -395,7 +407,7 @@ def runtime_verdict(observed_dir: Path | None, console_path: Path, mappings_path
             overall = "LLAMA_CPP_METAL_NATIVE_ABORT_GRAMMAR_OR_TRANSPORT"
         elif mtmd_missing_symbol:
             overall = "LLAMA_CPP_METAL_MTMD_ABI_SYMBOL_MISSING"
-        elif status == "VLM_GPU_REPORTED" and metal_reported and llama_offload_reported and gpu_power_label:
+        elif status == "VLM_GPU_REPORTED" and metal_reported and llama_offload_reported and activity_measured:
             overall = "LLAMA_CPP_METAL_GPU_OFFLOAD_AND_SYSTEM_GPU_ACTIVITY_CORROBORATED_EXECUTION_NOT_PER_OPERATOR_PROVEN"
         elif llama_reported and status == "VLM_GPU_REPORTED":
             overall = "LLAMA_CPP_METAL_VLM_GPU_DEVICE_REPORTED_EXECUTION_NOT_INDEPENDENTLY_PROVEN"
@@ -405,7 +417,7 @@ def runtime_verdict(observed_dir: Path | None, console_path: Path, mappings_path
             overall = "LLAMA_CPP_BACKEND_REPORTED_METAL_UNCONFIRMED"
         else:
             overall = "LLAMA_CPP_BACKEND_RUNTIME_EVIDENCE_MISSING"
-    elif scene_gpu_trace_consistent and metal_reported and power_records and gpu_power_label:
+    elif scene_gpu_trace_consistent and metal_reported and power_records and activity_measured:
         # powermetrics is system-wide, not attributable to this PID, but many
         # successful high-residency samples during the end-to-end run add
         # independent system-GPU corroboration to the scene-call GPU snapshots.
@@ -420,7 +432,7 @@ def runtime_verdict(observed_dir: Path | None, console_path: Path, mappings_path
         overall = "VLM_GPU_TARGET_CONFIGURED_BUT_DEFAULT_DEVICE_SNAPSHOT_CPU"
     elif explicit_gpu_target and gpu_generation_stream_seen:
         overall = "VLM_GPU_TARGET_AND_GENERATION_STREAM_CONFIGURED_EXECUTION_UNPROVEN"
-    elif status == "VLM_GPU_REPORTED" and mlx_reported and metal_reported and gpu_power_label:
+    elif status == "VLM_GPU_REPORTED" and mlx_reported and metal_reported and activity_measured:
         overall = "MLX_METAL_AND_SYSTEM_GPU_ACTIVITY_CORROBORATED"
     elif "cpu" in vlm_device.lower() and gpu_stream_setup:
         overall = "VLM_DEVICE_CPU_CONFLICTS_WITH_GPU_STREAM_SETUP"
@@ -449,6 +461,9 @@ def runtime_verdict(observed_dir: Path | None, console_path: Path, mappings_path
             "mlx_reported": mlx_reported, "metal_reported": metal_reported,
             "gpu_stream_setup_log_found": gpu_stream_setup,
             "successful_powermetrics_samples": len(power_records), "gpu_power_activity_label_found": gpu_power_label,
+            "positive_system_gpu_activity_measured": activity_measured,
+            "sampled_max_gpu_power_watts": max(watts, default=None),
+            "sampled_max_gpu_active_residency_percent": max(residency, default=None),
             "ml_or_metal_libraries_mapped": mapped,
             "runtime_trace_snapshot_count": len(trace_snapshots),
             "runtime_trace_snapshots": trace_snapshots[-16:],
@@ -469,8 +484,10 @@ def main() -> int:
         return 2
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--video", required=True, help="Path to the local source video.")
-    ap.add_argument("--settings", default=str(DEFAULT_SETTINGS))
-    ap.add_argument("--runner", required=True, help="Path to scripts/vce_observed_run.py")
+    ap.add_argument("--settings", default=str(DEFAULT_SETTINGS if DEFAULT_SETTINGS.is_file()
+                                                else ROOT / "videocontext_settings.json"))
+    ap.add_argument("--runner", default=str(DEFAULT_RUNNER),
+                    help="Observer that accepts --inference-backend and --profile. Defaults to the A/B observer.")
     ap.add_argument("--api-url", default="http://127.0.0.1:7555")
     ap.add_argument("--out-root", default=str(DEFAULT_OUTPUT))
     ap.add_argument("--interval", type=float, default=2.0)
@@ -508,7 +525,7 @@ def main() -> int:
               "observer_profile": args.observer_profile,
               "interval_seconds": args.interval, "powermetrics_requested": args.powermetrics,
               "sample_stacks": args.sample_stacks, "vmmap": args.vmmap,
-              "note": "The observer may apply selected backend/profile settings through the local UI API; the launcher restores the original settings snapshot after the run."}
+              "note": "The observer restores only the settings it changes and reports ambiguous custody without a retry."}
     (out / "watchdog_config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     endpoint = local_listener_endpoint(args.api_url)
     cmd = [sys.executable, str(runner), "--video", str(video), "--settings", str(settings),
@@ -586,7 +603,7 @@ def main() -> int:
 
     observed_root = out / "observed_runs"
     observed_dirs = sorted((p for p in observed_root.glob("run_*") if p.is_dir())) if observed_root.exists() else []
-    observed_dir = observed_dirs[-1] if observed_dirs else None
+    observed_dir = observed_dirs[0] if len(observed_dirs) == 1 else None
     metrics = summarize_process_samples(process_path)
     metrics["ps_parser_diagnostics"] = str(ps_debug_path)
     (out / "process_resource_summary.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -611,7 +628,7 @@ def main() -> int:
     print("Verdict:", verdict["overall_verdict"])
     print("Max sampled RSS MiB:", metrics.get("max_observed_rss_mib"))
     print("Summary:", out / "watchdog_summary.json")
-    return 130 if interrupted else (child.returncode or 0)
+    return 130 if interrupted else (child.returncode or (0 if observed_dir else 2))
 
 
 if __name__ == "__main__":

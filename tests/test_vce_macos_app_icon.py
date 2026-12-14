@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,24 +11,40 @@ DOC = ROOT / "docs" / "MACOS_APP_ICON.md"
 
 
 class VceMacOSIconRecoveryTests(unittest.TestCase):
-    def test_icon_installer_has_backup_and_bundle_icon_configuration(self):
+    def test_icon_installer_signs_and_verifies_a_separate_bundle(self):
         script = INSTALLER.read_text(encoding="utf-8")
         for required in (
-            "VideoContext_UI_Weighted_Progress_v4/favicon.png",
-            "VideoContext-Engine-icon-backup-",
+            'ditto "$SOURCE_APP" "$CANDIDATE"',
             "iconutil -c icns",
             "CFBundleIconFile",
             "VideoContextEngine.icns",
             "codesign --verify --deep --strict",
-            "lsregister",
+            "RENAME_EXCL",
         ):
             self.assertIn(required, script)
 
-    def test_icon_recovery_is_documented_and_warns_about_source_resolution(self):
+    def test_existing_bundle_is_rejected_before_any_writes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = root / "Existing.app"
+            plist = app / "Contents/Info.plist"
+            plist.parent.mkdir(parents=True)
+            plist.write_bytes(b"original plist")
+            icon = root / "custom.png"
+            icon.write_bytes(b"placeholder")
+            result = subprocess.run(
+                ["/bin/bash", str(INSTALLER), str(icon), str(app), str(app)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("новый путь .app", result.stderr)
+            self.assertEqual(plist.read_bytes(), b"original plist")
+            self.assertCountEqual(root.iterdir(), [app, icon])
+
+    def test_documentation_describes_the_new_output_argument(self):
         doc = DOC.read_text(encoding="utf-8")
-        self.assertIn("favicon.png", doc)
-        self.assertIn("резервную копию", doc)
-        self.assertIn("64×64 px", doc)
+        self.assertIn("ICON.png NEW.app", doc)
+        self.assertIn("1024×1024", doc)
 
 
 if __name__ == "__main__":

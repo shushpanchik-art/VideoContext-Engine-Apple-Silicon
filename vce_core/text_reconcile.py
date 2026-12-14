@@ -33,7 +33,6 @@ def _text_llm_normalize_list(value: Any, item_limit: int = 24) -> List[str]:
 def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, Any]], original_summary: str) -> Dict[str, Any]:
     """Reconcile claims with evidence, keep support strict, and avoid duplicate key points."""
     import difflib
-    import math
 
 
     def _norm(value: Any) -> str:
@@ -214,44 +213,20 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
 
     payload["scene_enrichment"] = [enrich_by_id[sid] for sid in ordered_ids if sid in enrich_by_id]
 
-    # Source-specific entailment check for evidence labels. A source is attached only when it
-    # supports at least the core terms of the claim; the mere presence of OCR is not evidence.
+    # Lexical overlap can suggest a rewrite but cannot substantiate a claim.
+    # Bind generated wording to a complete statement within a single modality.
+    def _statement_key(text: str) -> str:
+        return re.sub(r"\s+", " ", text.strip()).rstrip(".")
+
     def _supports(claim: str, source_text: str) -> bool:
-        if not claim.strip() or not source_text.strip():
+        key = _statement_key(claim)
+        if not key or not source_text:
             return False
-        claim_n = _norm(claim)
-        source_n = _norm(source_text)
-        if len(claim_n) >= 12 and claim_n in source_n:
+        source = re.sub(r"(?m)^\[Кадр\s+[^\]]+\]\s*", "", source_text)
+        if key == _statement_key(source):
             return True
-        # Result claims must be supported by an explicit result statement, not by an end card.
-        if result_cues.search(claim) and result_cues.search(source_text):
-            claim_result = re.search(
-                r"не\s*соответ\w*(?:\s+\w+){0,3}|несоответ\w*(?:\s+\w+){0,3}|нарушен\w*(?:\s+\w+){0,3}|ошибк\w*(?:\s+\w+){0,3}", claim, re.I
-            )
-            if claim_result:
-                source_result = re.search(
-                    r"не\s*соответ\w*(?:\s+\w+){0,3}|несоответ\w*(?:\s+\w+){0,3}|нарушен\w*(?:\s+\w+){0,3}|ошибк\w*(?:\s+\w+){0,3}", source_text, re.I
-                )
-                if source_result and (
-                    "соответ" in claim_result.group(0).casefold()
-                    and "соответ" in source_result.group(0).casefold()
-                    or "наруш" in claim_result.group(0).casefold()
-                    and "наруш" in source_result.group(0).casefold()
-                    or "ошибк" in claim_result.group(0).casefold()
-                    and "ошибк" in source_result.group(0).casefold()
-                ):
-                    return True
-        claim_tokens = _tokens(claim)
-        source_tokens = set(_tokens(source_text))
-        if not claim_tokens:
-            return False
-        overlap = sum(1 for token in claim_tokens if token in source_tokens)
-        if len(claim_tokens) <= 3:
-            required = min(2, len(claim_tokens))
-        else:
-            required = max(2, math.ceil(len(claim_tokens) * 0.30))
-        # A distinct product/protocol name alone is not sufficient to support a broad factual claim.
-        return overlap >= required
+        statements = re.split(r"(?<=[.!?。！？])\s+|\n+", source)
+        return any(key == _statement_key(statement) for statement in statements)
 
     source_kinds = ("speech", "ocr", "visual", "tags")
     value_pattern = re.compile(
@@ -265,9 +240,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
 
     def _get_supported_sources(claim: str, seg: Dict[str, Any]) -> List[str]:
         sources = _field_sources(seg)
-        signed = {value for value, _ in _values(claim) if value.startswith(("+", "-"))}
-        return [kind for kind in source_kinds if _supports(claim, sources.get(kind, ""))
-                and signed <= {value for value, _ in _values(sources.get(kind, ""))}]
+        return [kind for kind in source_kinds if _supports(claim, sources[kind])]
 
     def _specific_evidence(point):
         required = _values(point["text"])

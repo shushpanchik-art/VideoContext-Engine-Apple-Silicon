@@ -155,7 +155,7 @@ class RuntimeEvidenceTests(unittest.TestCase):
                 "VLM_SCENE_TRACE_DEFAULT_AND_GENERATION_STREAM_GPU_EXECUTION_UNPROVEN",
             )
 
-    def test_scene_gpu_trace_plus_successful_gpu_power_samples_corrobates_system_activity(self):
+    def test_scene_gpu_trace_requires_measured_positive_system_activity(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             observed = root / "observed"
@@ -216,6 +216,21 @@ class RuntimeEvidenceTests(unittest.TestCase):
                 result["overall_verdict"],
                 "VLM_SCENE_GPU_WIRING_AND_SYSTEM_GPU_ACTIVITY_CORROBORATED_EXECUTION_NOT_PER_OPERATOR_PROVEN",
             )
+            for stdout, returncode in (
+                ("GPU Power: 0 mW\nGPU HW active residency: 0.00%\n", 0),
+                ("GPU Power\nGPU HW active frequency: 1296 MHz\n", 0),
+                ("GPU HW active residency: 101.00%\n", 0),
+                ("GPU Power: 36 W\n", 1),
+            ):
+                with self.subTest(stdout=stdout, returncode=returncode):
+                    power.write_text(json.dumps({
+                        "status": "sampled", "returncode": returncode, "stdout": stdout,
+                    }) + "\n")
+                    result = watchdog.runtime_verdict(observed, console, mappings, power)
+                    self.assertEqual(
+                        result["overall_verdict"],
+                        "VLM_SCENE_TRACE_DEFAULT_AND_GENERATION_STREAM_GPU_EXECUTION_UNPROVEN",
+                    )
 
     def test_scene_cpu_snapshot_keeps_load_time_cpu_warning(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -1,7 +1,6 @@
 import ast
 import contextvars
 from pathlib import Path
-import hashlib
 import importlib.util
 import json
 import re
@@ -9,6 +8,9 @@ import tempfile
 import shutil
 import subprocess
 import unittest
+import os
+import sys
+import zipfile
 from typing import Any, Dict
 
 
@@ -18,15 +20,6 @@ _SPEC = importlib.util.spec_from_file_location("vce_observed_llama_cpp_run", OBS
 _OBSERVER = importlib.util.module_from_spec(_SPEC)
 assert _SPEC and _SPEC.loader
 _SPEC.loader.exec_module(_OBSERVER)
-
-
-def git_blob_sha(path: Path) -> str:
-    return git_blob_sha_data(path.read_bytes())
-
-
-def git_blob_sha_data(data: bytes) -> str:
-    header = b"blob " + str(len(data)).encode("ascii") + b"\0"
-    return hashlib.sha1(header + data).hexdigest()
 
 
 class TestLlamaCppNsrspecRunner(unittest.TestCase):
@@ -56,24 +49,21 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         self.assertIn('open -a "$APP"', self.launcher)
         self.assertNotIn('open "$API', self.launcher)
         self.assertIn('ROOT="${VCE_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"', self.launcher)
-        self.assertIn('VIDEO="${VCE_VIDEO:-$HOME/Downloads/NSR Specification/', self.launcher)
+        self.assertIn('VIDEO="${VCE_VIDEO:-}"', self.launcher)
         self.assertIn('--video) [[ $# -ge 2 ]] || fail "--video требует путь"; VIDEO="$2"; shift 2 ;;', self.launcher)
         self.assertNotIn("video_path = input(", self.launcher)
         self.assertIn('"video_path": video_path', self.launcher)
 
-    def test_pinned_tool_hashes_match_repository_blobs(self):
-        expected = {"installer": "934739bd0b5f70dc26665adc115a181d365330e0"}
-        actual = {"installer": git_blob_sha(ROOT / "tools/bench/install_vce_mtmd_loader_fix.py")}
-        self.assertEqual(actual, expected)
-        for sha in expected.values():
-            self.assertIn(sha, self.launcher)
+    def test_mtmd_verifier_rejects_working_bytes_that_differ_from_head(self):
+        self.assertIn('git -C "$ROOT" rev-parse HEAD:tools/bench/install_vce_mtmd_loader_fix.py', self.launcher)
+        self.assertIn('git -C "$ROOT" hash-object --no-filters "$MTMD_INSTALLER"', self.launcher)
+        self.assertIn('Рабочий MTMD installer отличается от Git.', self.launcher)
         self.assertNotIn("RUNNER_BLOB_SHA", self.launcher)
         self.assertNotIn('hash-object "$ROOT/tools/bench/vce_observed_llama_cpp_run.py"', self.launcher)
-        self.assertNotIn("13bb85082a5ba9da5a7a555cb847fa52774c8e8b", self.launcher)
 
     def test_mtmd_installer_is_pinned_and_runs_before_app_start(self):
         self.assertIn('MTMD_INSTALLER="$ROOT/tools/bench/install_vce_mtmd_loader_fix.py"', self.launcher)
-        self.assertIn('MTMD_INSTALLER_BLOB_SHA="934739bd0b5f70dc26665adc115a181d365330e0"', self.launcher)
+        self.assertIn('rev-parse HEAD:tools/bench/install_vce_mtmd_loader_fix.py', self.launcher)
         self.assertNotIn("TOOLS_COMMIT=", self.launcher)
         self.assertIn('"$PY" "$MTMD_INSTALLER" --report', self.launcher)
         self.assertLess(
@@ -86,7 +76,7 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         self.assertIn("if resolved is not None:", self.launcher)
 
     def test_tool_integrity_is_checked_before_live_server_guard(self):
-        check = self.launcher.index('git -C "$ROOT" hash-object "$MTMD_INSTALLER"')
+        check = self.launcher.index('git -C "$ROOT" hash-object --no-filters "$MTMD_INSTALLER"')
         server_guard = self.launcher.index('API_PIDS=')
         installer = self.launcher.index('"$PY" "$MTMD_INSTALLER" --report')
         app_start = self.launcher.index('open -a "$APP"')
@@ -95,9 +85,9 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         self.assertLess(installer, app_start)
         self.assertIn('WATCHDOG="$ROOT/tools/bench/vce_runtime_watchdog.py"', self.launcher)
         self.assertNotIn('hash-object "$TOOLS_DIR/vce_runtime_watchdog.py"', self.launcher)
-        self.assertIn("lsof -nP -tiTCP:7555", self.launcher)
+        self.assertIn('lsof -nP -tiTCP:"$API_PORT"', self.launcher)
         self.assertIn("pgrep -f", self.launcher)
-        self.assertIn("дождись закрытия API на порту 7555", self.launcher)
+        self.assertIn("дождись закрытия API на порту $API_PORT", self.launcher)
         self.assertIn("printf 'API listener PID(s): %s", self.launcher)
 
     def test_observer_backend_argument_builds_separate_mlx_and_gguf_settings(self):
@@ -109,7 +99,7 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         # Whisper remains openai-whisper / PyTorch-MPS in both A/B passes.
         for settings in (mlx, llama):
             self.assertEqual(settings["runtime_profile"], "baseline_mps_sequential")
-            self.assertFalse(settings["enable_mlx_whisper"])
+            self.assertNotIn("enable_mlx_whisper", settings)
             self.assertNotIn("enable_ocr_cache", settings)
             self.assertEqual(settings["whisper_model"], "large")
             self.assertEqual(settings["vlm_model"], "mlx-community/Qwen3-VL-8B-Instruct-4bit")
@@ -191,16 +181,14 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         self.assertIn("for key, value in backend_settings.items()", self.observer)
         self.assertNotIn("if differences:", self.observer)
 
-    def test_ab_settings_snapshot_restores_backend_settings(self):
-        self.assertIn('"vlm_model", "text_llm_model",', self.launcher)
-        self.assertIn('Path(snapshot).write_text(json.dumps(settings', self.launcher)
-        self.assertIn('payload = {key: value for key, value in original.items() if key in current_before', self.launcher)
-        self.assertIn('--restore-settings-offline --settings "$SETTINGS" --restore-from "$ORIGINAL_API_SETTINGS"', self.launcher)
-        self.assertIn('if [[ "$API_READY" != "1" ]]; then', self.launcher)
-        self.assertIn('API-восстановление не удалось; перехожу к резервному восстановлению локального JSON.', self.launcher)
-        self.assertNotIn('RESTORE_DONE" != "1" && "$API_READY" == "1"', self.launcher)
-        finish = self.launcher[self.launcher.index("finish() {"):self.launcher.index("trap finish EXIT")]
-        self.assertIn("restore_settings", finish)
+    def test_ab_outer_restoration_only_compares_live_settings(self):
+        verifier = self.launcher[self.launcher.index("verify_original_settings() {"):
+                                 self.launcher.index("upload_forensic_bundle() {")]
+        self.assertIn('urlopen(api.rstrip("/") + "/api/v1/ui-settings"', verifier)
+        self.assertIn('current[key] != value', verifier)
+        self.assertNotIn('--restore-settings-offline', self.launcher)
+        self.assertIn('verify_original_settings || fail', self.launcher)
+        self.assertIn("recognition_language_options", verifier)
 
     def test_offline_settings_restore_restores_snapshot_and_preserves_unknown_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,7 +213,7 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
             self.assertEqual(restored["inference_backend"], "mlx_metal")
             self.assertEqual(restored["future_private_setting"], "preserve")
 
-    def test_patch_installer_manifest_does_not_depend_on_git_history(self):
+    def test_historical_verifier_has_a_pinned_complete_cohort(self):
         self.assertRegex(self.patch_installer, r'(?m)^DEFAULT_PATCH_REF="[0-9a-f]{40}"$')
         self.assertIn('PATCH_REF="${VCE_PATCH_REF:-$DEFAULT_PATCH_REF}"', self.patch_installer)
         manifest = self.patch_installer.split('FILES="\n', 1)[1].split('\n"\n', 1)[0]
@@ -251,28 +239,18 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
             self.assertRegex(expected_sha, r"^[0-9a-f]{40}$", path)
         self.assertRegex(self.patch_installer, r'(?m)^SMOKE_SHA="[0-9a-f]{40}"$')
         self.assertIn('stage_file "$SMOKE_REL" "$SMOKE_SHA"', self.patch_installer)
-        install_flow = self.patch_installer.split("# Refuse to overwrite", 1)[1]
-        self.assertLess(install_flow.index("\nstage_cohort\n"), install_flow.index('mkdir -p "$BACKUP"'))
-        self.assertLess(install_flow.index("\nstage_cohort\n"), install_flow.index('PATCH_INSTALL_STARTED=1'))
+        self.assertIn('[[ "$VERIFY_ONLY" == "1" ]] || fail', self.patch_installer)
         self.assertIn('exec /bin/bash "$ROOT/tools/bench/vce_patch_test_run_nsrspec_json.command" "$@"', self.legacy_patch_installer)
         self.assertNotIn("PATCH_COMMIT=", self.legacy_patch_installer)
         self.assertNotIn("/Users/", self.patch_installer)
-        self.assertIn('if ! command -v rclone >/dev/null 2>&1; then', self.patch_installer)
-        self.assertIn("validation archive kept locally", self.patch_installer)
-        self.assertIn('if [[ "$SKIP_AB" == "1" ]]; then', self.patch_installer)
-        self.assertIn('SKIPPED: VCE_SKIP_AB=1; no real model was loaded during installer validation.', self.patch_installer)
-        self.assertIn('if [[ "$SKIP_AB" != "1" ]]; then', self.patch_installer)
-        self.assertIn('chmod 755 "$ROOT/tools/bench/vce_run_nsrspec_ab.command" "$ROOT/tools/bench/vce_patch_test_run_nsrspec_ab.command"', self.patch_installer)
         self.assertNotIn("scripts/vce_llama_json_smoke_test.py", self.patch_installer)
         self.assertIn('tools/bench/vce_llama_json_smoke_test.py', self.patch_installer)
         self.assertIn('(run_dir / "response.json").write_bytes(response_bytes)', self.observer)
         self.assertIn('"generate_json": False', self.observer)
 
-    def test_patch_installer_uses_full_pytest_suite_and_profiles(self):
-        self.assertIn('"$PY" -m pytest -q tests', self.patch_installer)
-        self.assertIn('"$PY" -m pytest -q "$ROOT/tools/bench/test_vce_llama_cpp_nsrspec_runner.py"', self.patch_installer)
-        self.assertIn('"$ROOT/domain_profiles/nsrspec.py"', self.patch_installer)
-        self.assertIn('export VCE_ROOT="$ROOT" VCE_VIDEO="$VIDEO" VCE_APP="$APP" VCE_API_URL="$API"', self.patch_installer)
+    def test_historical_verifier_cannot_install_or_execute_downloaded_code(self):
+        for statement in ("-m pytest", "/usr/bin/install", "open -a", "rclone", "chmod ", "PATCH_INSTALL_STARTED"):
+            self.assertNotIn(statement, self.patch_installer)
 
     def test_runtime_records_mps_device_with_index_as_verified(self):
         self.assertIn("def _vce_device_type_name(value: Any) -> str:", self.runtime)
@@ -295,59 +273,94 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         self.assertIn('merged["vlm_model"] = DEFAULT_VLM_MODEL_MLX', self.runtime)
         self.assertIn('merged["text_llm_model"] = TEXT_LLM_DEFAULT_MODEL', self.runtime)
 
-    def test_empty_out_root_aborts_before_archive_or_dropbox_upload(self):
-        self.assertIn('local file_count', self.launcher)
-        self.assertIn('find "$OUT_ROOT" -type f ! -name "SHA256SUMS.txt"', self.launcher)
-        self.assertIn('OUT_ROOT пуст; архив не создаю, upload отменён.', self.launcher)
-        self.assertLess(
-            self.launcher.index('OUT_ROOT пуст; архив не создаю, upload отменён.'),
-            self.launcher.index('/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$OUT_ROOT" "$archive"'),
-        )
-        self.assertLess(
-            self.launcher.index('OUT_ROOT пуст; архив не создаю, upload отменён.'),
-            self.launcher.index('rclone copyto "$archive" "$remote_file" --progress'),
-        )
+    def run_packaging(self, with_evidence=True, upload=False, corrupted_remote=False):
+        if sys.platform != "darwin":
+            self.skipTest("Requires macOS ditto for ZIP creation")
+        start = self.launcher.index("upload_forensic_bundle() {")
+        finish = self.launcher.index("\nfinish() {", start)
+        function = self.launcher[start:finish]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "fixture"
+            out.mkdir()
+            if with_evidence:
+                (out / "run.json").write_text("{}")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            rclone = bin_dir / "rclone"
+            rclone.write_text(
+                "#!/bin/bash\n"
+                'printf "%s\\n" "$1" >> "$MOCK_CALLS"\n'
+                'case "$1" in\n'
+                '  copyto) [[ "$3" == "fake:private/VCE_NSRSPEC_AB_fixture.zip" ]] || exit 3\n'
+                '          /bin/cp "$2" "$MOCK_REMOTE" || exit 4\n'
+                '          if [[ "$MOCK_CORRUPT" == 1 ]]; then printf X | dd of="$MOCK_REMOTE" bs=1 seek=0 conv=notrunc 2>/dev/null; fi ;;\n'
+                '  cat) /bin/cat "$MOCK_REMOTE" ;;\n'
+                '  *) exit 5 ;;\n'
+                'esac\n'
+            )
+            rclone.chmod(0o755)
+            mock_calls = root / "calls"
+            env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                       OUT_ROOT=str(out), OUT_PARENT=tmp, STAMP="fixture",
+                       UPLOAD_DONE="0", UPLOAD_AUTHORIZED=str(int(upload)),
+                       DROPBOX_REMOTE="fake", DROPBOX_BASE="private", MOCK_CALLS=str(mock_calls),
+                       MOCK_REMOTE=str(root / "simulated-remote"), MOCK_CORRUPT=str(int(corrupted_remote)))
+            result = subprocess.run(
+                ["/bin/bash", "-c", "set -Eeuo pipefail\nnote() { echo \"$*\"; }\n" + function + "\nupload_forensic_bundle"],
+                env=env, capture_output=True, text=True, timeout=20, check=False,
+            )
+            archive = root / "VCE_NSRSPEC_AB_fixture.zip"
+            names = None
+            if archive.exists():
+                with zipfile.ZipFile(archive) as bundle:
+                    names = bundle.namelist()
+            calls = mock_calls.read_text().splitlines() if mock_calls.exists() else []
+            return result.returncode, result.stdout + result.stderr, names, calls
 
-    def test_dropbox_is_optional_and_local_zip_is_a_successful_fallback(self):
-        self.assertIn('if [[ "$DROPBOX_AVAILABLE" != "1" ]]; then', self.launcher)
-        self.assertIn("forensic ZIP сохранён локально", self.launcher)
-        self.assertNotIn('command -v rclone >/dev/null 2>&1 || fail', self.launcher)
+    def test_empty_evidence_directory_does_not_create_archive(self):
+        status, output, archive, calls = self.run_packaging(with_evidence=False)
+        self.assertNotEqual(status, 0)
+        self.assertIn("Нет файлов для forensic ZIP.", output)
+        self.assertIsNone(archive)
+        self.assertEqual(calls, [])
 
-    def test_single_bundle_contains_both_runs_and_verified_private_dropbox_upload(self):
-        self.assertIn("20261104_224554_1f098d/VCE_forensic_runs_NSRSPEC_AB", self.launcher)
-        self.assertIn('/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$OUT_ROOT" "$archive"', self.launcher)
-        self.assertIn('rclone copyto "$archive" "$remote_file" --progress', self.launcher)
-        self.assertIn('rclone size "$remote_file" --json', self.launcher)
-        self.assertIn("DROPBOX_UPLOAD=SUCCESS", self.launcher)
-        self.assertNotIn('rclone copyto "$VIDEO"', self.launcher)
-        self.assertIn("RUN1_MLX_METAL_EXIT", self.launcher)
-        self.assertIn("RUN2_LLAMA_CPP_METAL_EXIT", self.launcher)
+    def test_dropbox_is_off_by_default_even_when_available(self):
+        self.assertIn('UPLOAD_PRIVATE="${VCE_UPLOAD_PRIVATE_REPORTS:-0}"', self.launcher)
+        self.assertIn('if [[ "$UPLOAD_PRIVATE" == "1" ]]; then', self.launcher)
+        self.assertIn('VCE_DROPBOX_REMOTE и VCE_DROPBOX_BASE', self.launcher)
+        status, output, archive, calls = self.run_packaging()
+        self.assertEqual(status, 0, output)
+        self.assertIn("сохранён локально", output)
+        self.assertEqual(calls, [])
+        self.assertIn("fixture/run.json", archive)
+
+    def test_opted_in_archive_is_verified_by_remote_content(self):
+        for equal in (True, False):
+            with self.subTest(equal=equal):
+                status, output, archive, calls = self.run_packaging(upload=True, corrupted_remote=not equal)
+                self.assertEqual(status, 0 if equal else 1, output)
+                self.assertEqual("DROPBOX_UPLOAD=SUCCESS" in output, equal)
+                self.assertEqual(calls, ["copyto", "cat"])
+                self.assertIn("fixture/SHA256SUMS.txt", archive)
+                self.assertIn("fixture/run.json", archive)
+        self.assertIn("--immutable", self.launcher)
         self.assertIn("--observer-profile nsrspec", self.launcher)
-        self.assertIn("--profile", self.watchdog)
         self.assertIn("settings_restore_report.json", self.launcher)
-
-
-    def test_exit_trap_collects_external_log_and_uploads_after_restore_failure(self):
-        finish = self.launcher[
-            self.launcher.index("finish() {"):
-            self.launcher.index("trap finish EXIT")
-        ]
-        self.assertIn("restore_settings", finish)
-        self.assertIn("capture_external_logs", finish)
-        self.assertIn("upload_forensic_bundle", finish)
-        self.assertLess(finish.index("restore_settings"), finish.index("upload_forensic_bundle"))
-        self.assertIn('local server_log="$HOME/Library/Logs/VideoContext Engine/server.log"', self.launcher)
-        self.assertIn('/bin/cp -p "$server_log" "$OUT_ROOT/server.log"', self.launcher)
-        self.assertIn("SHA256SUMS.txt", self.launcher)
-        self.assertIn('/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$OUT_ROOT" "$archive"', self.launcher)
-        self.assertIn('rclone copyto "$archive" "$remote_file" --progress', self.launcher)
-        self.assertIn('rclone size "$remote_file" --json', self.launcher)
-        self.assertIn('trap finish EXIT', self.launcher)
         self.assertNotIn('rclone copyto "$VIDEO"', self.launcher)
-        self.assertIn('20261104_224554_1f098d/VCE_forensic_runs_NSRSPEC_AB', self.launcher)
+
+
+    def test_packaging_uses_the_current_evidence_directory_only(self):
+        start = self.launcher.index("upload_forensic_bundle() {")
+        finish = self.launcher[self.launcher.index("finish() {"):self.launcher.index("trap finish EXIT")]
+        self.assertLess(finish.index("verify_original_settings"), finish.index("upload_forensic_bundle"))
+        self.assertIn('settings_restore_status=%s', finish)
+        self.assertNotIn("capture_external_logs", self.launcher)
+        self.assertIn('ditto "$OUT_ROOT" "$copy"', self.launcher[start:])
+        self.assertIn('trap finish EXIT', self.launcher)
 
     def test_legacy_llama_launcher_routes_to_ab_launcher(self):
-        self.assertIn('exec "$SCRIPT_DIR/vce_run_nsrspec_ab.command"', self.legacy_launcher)
+        self.assertIn('exec /bin/bash "$SCRIPT_DIR/vce_run_nsrspec_ab.command"', self.legacy_launcher)
 
     def test_real_mmproj_preflight_downloads_pinned_pair_and_initializes_mtmd_context(self):
         self.assertIn("VLM_HF_REPO_REVISION", self.launcher)
@@ -385,24 +398,19 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
         self.assertIn('init_keyword = "mmproj_path"', self.launcher)
         self.assertIn('report["handler_constructor"] = "passed"', self.launcher)
 
-    def test_llama_cpp_pass_is_gated_by_successful_mlx_baseline(self):
+    def test_llama_cpp_pass_is_gated_by_successful_or_proven_terminal_mlx_baseline(self):
         baseline = self.launcher.index('run_backend "mlx_metal" "$OUT_ROOT/run1_mlx_metal"')
-        gate = self.launcher.index('if [[ "$RUN1_EXIT" -ne 0 && "$DIAGNOSTIC_LLAMA_CPP" != "1" ]]; then')
+        gate = self.launcher.index('if [[ "$RUN1_EXIT" -ne 0 ]] && { [[ "$DIAGNOSTIC_LLAMA_CPP"')
         llama = self.launcher.index('run_backend "llama_cpp_metal" "$OUT_ROOT/run2_llama_cpp_metal"')
         self.assertLess(baseline, gate)
         self.assertLess(gate, llama)
+        self.assertIn("! first_pass_ended", self.launcher[gate:llama])
         self.assertIn("RUN2_EXIT=125", self.launcher[gate:llama])
-        self.assertIn("MLX baseline завершился ошибкой; llama.cpp пропущен", self.launcher[gate:llama])
-        self.assertIn('if [[ "$RUN1_EXIT" -ne 0 ]]; then\n      RUN2_DIAGNOSTIC=1', self.launcher[gate:llama])
-        diagnostic_assignment = self.launcher.index("RUN2_DIAGNOSTIC=1", gate)
-        self.assertLess(diagnostic_assignment, llama)
-        self.assertIn('"diagnostic_only": diagnostic_only', self.launcher)
-        self.assertIn('"baseline_gate_for_llama_cpp": not diagnostic_only', self.launcher)
+        self.assertIn("RUN2_DIAGNOSTIC=1", self.launcher[gate:llama])
+        self.assertIn('receipt["request_outcome"] == "http_terminal"', self.launcher)
+        self.assertIn('restore["status"] in {"restored", "not_needed"}', self.launcher)
         self.assertIn('and not diagnostic_only and ocr_cache_values_match', self.launcher)
-        self.assertIn('"ocr_cache_enabled_during_runs": ocr_cache_run1 if ocr_cache_values_match else None', self.launcher)
         self.assertIn("--diagnostic-llama-cpp", self.launcher)
-        self.assertIn('"role": "diagnostic-only" if diagnostic_only else "comparison backend"', self.launcher)
-        self.assertIn('"skipped_reason": run2_skipped_reason', self.launcher)
 
     def test_pinned_fork_and_hf_revision_are_explicit(self):
         requirements = (ROOT / "requirements-llama-cpp-metal.txt").read_text(encoding="utf-8")
@@ -765,11 +773,11 @@ class TestLlamaCppNsrspecRunner(unittest.TestCase):
                 verdict = _OBSERVER.classify_backend_failure(200, payload)
                 self.assertEqual(verdict["code"], "INVALID_ANALYSIS_RESPONSE")
 
-    def test_observer_accepts_consistent_analysis_including_zero_scenes(self):
-        for segments in ([], [{"start": 0.0}]):
-            with self.subTest(segments=segments):
-                payload = {"meta": {"scene_count": len(segments)}, "segments": segments}
-                self.assertEqual(_OBSERVER.classify_backend_failure(200, payload)["code"], "PASS")
+    def test_observer_rejects_zero_scenes_and_accepts_consistent_analysis(self):
+        empty = {"meta": {"scene_count": 0}, "segments": []}
+        valid = {"meta": {"scene_count": 1}, "segments": [{"start": 0, "end": 3}]}
+        self.assertEqual(_OBSERVER.classify_backend_failure(200, empty)["code"], "INVALID_ANALYSIS_RESPONSE")
+        self.assertEqual(_OBSERVER.classify_backend_failure(200, valid)["code"], "PASS")
 
     def test_observer_timing_report_handles_non_object_params(self):
         _OBSERVER.print_timing_summary({"meta": {"params": None}}, 200, 0.1)

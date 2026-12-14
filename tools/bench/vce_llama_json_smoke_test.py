@@ -3,6 +3,7 @@
 from __future__ import annotations
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -10,20 +11,30 @@ MODEL_REVISION = "dc40af5d4666acd6ce1c1dd71ec61cee2f1c966e"
 MODEL_FILENAME = "qwen3.5-9b-Q4_K_M.gguf"
 
 def find_model() -> Path:
-    snapshots = (Path.home() / ".cache" / "huggingface" / "hub"
-                 / "models--gguf--Qwen3.5-9B-GGUF" / "snapshots")
-    preferred = snapshots / MODEL_REVISION / MODEL_FILENAME
-    if preferred.is_file():
-        return preferred
-    matches = sorted(snapshots.glob("*/" + MODEL_FILENAME)) if snapshots.is_dir() else []
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
-        raise FileNotFoundError("Qwen3.5 GGUF отсутствует в локальном Hugging Face cache: " + str(snapshots))
-    raise RuntimeError(
-        "Найдено несколько Qwen3.5 GGUF; ожидаемый pinned revision отсутствует: "
-        + ", ".join(str(path) for path in matches)
-    )
+    home = Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")).expanduser()
+    hub = Path(os.environ.get("HF_HUB_CACHE", home / "hub")).expanduser()
+    model = hub / "models--gguf--Qwen3.5-9B-GGUF" / "snapshots" / MODEL_REVISION / MODEL_FILENAME
+    if not model.is_file():
+        raise FileNotFoundError(f"В локальном кэше отсутствует закреплённый GGUF: {model}")
+    return model
+
+
+def strict_result(raw: str, finish_reason: str) -> None:
+    if finish_reason != "stop":
+        raise ValueError(f"Недопустимый finish_reason: {finish_reason!r}")
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Дублирующийся ключ JSON: {key}")
+            result[key] = value
+        return result
+
+    payload = json.loads(raw, object_pairs_hook=unique_object)
+    if (not isinstance(payload, dict) or payload.keys() != {"ok", "backend"}
+            or payload["ok"] is not True or payload["backend"] != "llama.cpp"):
+        raise ValueError("Несоответствие полей и типов JSON.")
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -55,13 +66,10 @@ def main() -> int:
         print("SMOKE_RAW_HEAD=" + raw[:1200], flush=True)
         print("SMOKE_RAW_TAIL=" + raw[-800:], flush=True)
         try:
-            parsed = json.loads(raw[raw.find("{"):])
-        except Exception as exc:
-            print("SMOKE_JSON=FAILED: " + repr(exc), file=sys.stderr, flush=True)
+            strict_result(raw, choice.get("finish_reason"))
+        except ValueError as error:
+            print(f"SMOKE_JSON=FAILED: {error}", file=sys.stderr, flush=True)
             return 3
-        if parsed != {"ok": True, "backend": "llama.cpp"}:
-            print("SMOKE_JSON=FAILED: unexpected payload " + repr(parsed), file=sys.stderr, flush=True)
-            return 4
         print("SMOKE_JSON=PASSED", flush=True)
         print("SMOKE_USAGE=" + json.dumps(response.get("usage"), ensure_ascii=False), flush=True)
         return 0
