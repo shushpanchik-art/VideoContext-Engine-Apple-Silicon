@@ -34,6 +34,8 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     """Reconcile claims with evidence, keep support strict, and avoid duplicate key points."""
     import difflib
 
+    key_point_limit = 260
+    transcript_note = "Полная реплика сохранена в исходном транскрипте."
 
     def _norm(value: Any) -> str:
         return re.sub(r"\W+", " ", str(value or "").casefold(), flags=re.UNICODE).strip()
@@ -43,6 +45,20 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         if len(value) <= limit:
             return value
         return value[:limit - 1].rstrip(" ,;:.") + "…"
+
+    def _complete_speech(speech: str) -> str:
+        statement = " ".join(speech.split())
+        return statement if len(statement) <= key_point_limit else ""
+
+    def _speech_quote(speech: str, attribution: str) -> str:
+        statement = _complete_speech(speech).removesuffix(".")
+        if not statement:
+            return ""
+        quote = f"«{statement}»"
+        if len(quote) > key_point_limit:
+            return ""
+        attributed = f"{attribution}: {quote}."
+        return attributed if len(attributed) <= key_point_limit else quote
 
     def _source_text(seg: Dict[str, Any]) -> str:
         tags = seg.get("visual_tags") if isinstance(seg.get("visual_tags"), dict) else {}
@@ -158,7 +174,9 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             topic = "Визуальное содержание"
         desc_parts = []
         if src["visual"]: desc_parts.append("Визуально: " + _compact(src["visual"], 360))
-        if src["speech"]: desc_parts.append("Речь: " + _compact(src["speech"], 240))
+        if src["speech"]:
+            spoken = _complete_speech(src["speech"])
+            desc_parts.append("Речь: " + spoken if spoken else transcript_note)
         if src["ocr"]: desc_parts.append("Текст на экране: " + _compact(src["ocr"], 220))
         points = []
         if result_topic_cues.search(evidence):
@@ -198,7 +216,8 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         if visual:
             desc = _compact(visual, 340)
         elif speech and len(speech.split()) >= 8:
-            desc = "Диктор говорит: " + _compact(speech, 220).rstrip(" .;:") + "."
+            spoken = _complete_speech(speech)
+            desc = "Диктор говорит: " + spoken.rstrip(" .;:") + "." if spoken else transcript_note
         elif src["ocr"]:
             desc = "Сцена показывает интерфейс с техническими подписями; подробный OCR сохранён в исходном поле."
         else:
@@ -277,49 +296,43 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             continue
         seen_by_scene.add(claim_key)
         evidence = _get_supported_sources(text_value, seg)
-        # If model's wording cannot be grounded in any source, prefer a short source-derived statement.
+        # When rewriting an unsupported claim from speech, keep the complete quote.
         if not evidence:
             src = _field_sources(seg)
             speech = src["speech"]
-            if speech and _supports(speech, speech):
-                text_value = "В речи говорится: «" + _compact(speech, 180).strip(" .;:") + "»."
+            if speech:
+                text_value = _speech_quote(speech, "В речи говорится")
                 evidence = ["speech"]
             else:
-                candidates = []
-                if speech: candidates.append(("speech", speech))
-                if src["ocr"]: candidates.append(("ocr", src["ocr"]))
-                if src["visual"]: candidates.append(("visual", src["visual"]))
+                kind = "ocr" if src["ocr"] else "visual"
                 # Do not turn a long OCR dump into a key point; use a short first sentence/line.
-                fallback_source = next(((kind, value) for kind, value in candidates if value.strip()), None)
-                if fallback_source:
-                    kind, value = fallback_source
-                    compact_source = re.sub(r"\[Кадр\s+[^\]]+\]\s*", "", value, flags=re.I)
-                    compact_source = re.split(r"[\n.!?]+", compact_source, maxsplit=1)[0].strip()
-                    if compact_source and len(compact_source) <= 220:
-                        text_value = _compact(compact_source, 220)
-                        evidence = [kind]
-                    else:
-                        continue
-                else:
+                compact_source = re.sub(r"\[Кадр\s+[^\]]+\]\s*", "", src[kind], flags=re.I)
+                compact_source = re.split(r"[\n.!?]+", compact_source, maxsplit=1)[0].strip()
+                if not compact_source or len(compact_source) > 220:
                     continue
-        # Correct near-verbatim long source dumps to concise source-backed enrichment wording.
-        norm_source = _norm(_source_text(seg))
-        norm_point = _norm(text_value)
-        if len(norm_point) >= 70 and (norm_point in norm_source or difflib.SequenceMatcher(None, norm_point, norm_source).ratio() >= 0.80):
-            enrichment = enrich_by_id.get(sid, {})
-            alternatives = enrichment.get("key_points", []) if isinstance(enrichment.get("key_points"), list) else []
-            replacement = next(
-                (str(candidate).strip() for candidate in alternatives if str(candidate).strip() and _get_supported_sources(str(candidate), seg)), ""
-            )
-            if replacement:
-                text_value = replacement
-                evidence = _get_supported_sources(text_value, seg)
+                text_value = _compact(compact_source, 220)
+                evidence = [kind]
+        elif "speech" not in evidence:
+            # Prefer concise source-backed enrichment when a model repeats a long source dump.
+            norm_source = _norm(_source_text(seg))
+            norm_point = _norm(text_value)
+            if len(norm_point) >= 70 and (norm_point in norm_source or difflib.SequenceMatcher(None, norm_point, norm_source).ratio() >= 0.80):
+                enrichment = enrich_by_id.get(sid, {})
+                alternatives = enrichment.get("key_points", []) if isinstance(enrichment.get("key_points"), list) else []
+                replacement = next(
+                    (str(candidate).strip() for candidate in alternatives if str(candidate).strip() and _get_supported_sources(str(candidate), seg)), ""
+                )
+                if replacement:
+                    text_value = replacement
+                    evidence = _get_supported_sources(text_value, seg)
+        if not text_value or len(text_value) > key_point_limit:
+            continue
         if sid in clean_points:
             other_points.append(clean_points[sid])
         clean_points[sid] = {
             "scene_id": sid,
             "time": format_text_llm_scene_timestamp(seg.get("start", 0)),
-            "text": _compact(text_value, 260),
+            "text": text_value,
             "evidence": evidence,
         }
 
@@ -333,7 +346,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         candidate = ""
         spoken_result = result_cues.search(src["speech"]) is not None
         if spoken_result:
-            candidate = "В речи сообщается: «" + _compact(src["speech"], 170).strip(" .;:") + "»."
+            candidate = _speech_quote(src["speech"], "В речи сообщается")
         elif src["speech"] and technical_cues.search(src["speech"]) and len(src["speech"]) <= 220:
             candidate = _compact(src["speech"].rstrip(" .;:—–"), 220)
         else:
@@ -367,7 +380,10 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         point = clean_points.get(sid)
         if not point:
             continue
-        if not any(_near_duplicate_claim(point["text"], previous["text"]) for previous in accepted):
+        # A shorter related statement may omit an explicit correction in the speech.
+        if "speech" in point["evidence"] or not any(
+            _near_duplicate_claim(point["text"], previous["text"]) for previous in accepted
+        ):
             accepted.append(point)
             continue
         seg = source_by_id[sid]

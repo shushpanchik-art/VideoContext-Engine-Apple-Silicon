@@ -131,6 +131,89 @@ class TextCoreGoldenTests(unittest.TestCase):
             "evidence": ["speech"],
         }])
 
+    def test_omitted_spoken_results_retain_both_ends_of_the_quote(self):
+        context = "в отчёте версии предварительного монтажа, " * 4
+        cases = {
+            "late_refutation": (
+                "Обнаружены нарушения требований " + context
+                + "но затем выяснилось, что нарушений не было."
+            ),
+            "no_refutation": (
+                "Обнаружены нарушения требований " + context
+                + "о чём затем сообщили комиссии."
+            ),
+            "early_refutation": (
+                "Нарушений требований не было " + context
+                + "а заключение передали комиссии."
+            ),
+        }
+        for case, speech in cases.items():
+            with self.subTest(case=case):
+                scene = {"scene_id": 1, "start": 12, "audio_transcript": speech}
+                output = {"executive_summary": "Синтетический отчёт.", "topics": [], "key_points": []}
+                result = core.postprocess_text_llm_payload(output, [scene])
+                point, = result["key_points"]
+                self.assertIn(f"«{speech.rstrip('.')}»", point["text"])
+                self.assertEqual((point["scene_id"], point["time"], point["evidence"]), (1, "00:00:12", ["speech"]))
+                self.assertIn(speech, result["scene_enrichment"][0]["improved_description"])
+                self.assertEqual(scene["audio_transcript"], speech)
+
+    def test_source_quote_does_not_inherit_opposite_ocr_or_a_model_claim(self):
+        speech = (
+            "Обнаружены нарушения требований "
+            + ("в отчёте версии предварительного монтажа, " * 4)
+            + "но затем выяснилось, что нарушений не было."
+        )
+        scene = {"scene_id": 1, "start": 12, "audio_transcript": speech,
+                 "ocr_text": "Обнаружены нарушения требований."}
+        output = {"executive_summary": "Синтетический отчёт.", "topics": [],
+                  "key_points": [{"scene_id": 1, "text": "Комиссия признала нарушения."}]}
+        result = core.postprocess_text_llm_payload(output, [scene])
+        point, = result["key_points"]
+        self.assertIn(f"«{speech.rstrip('.')}»", point["text"])
+        self.assertEqual(point["evidence"], ["speech"])
+        self.assertEqual(scene["ocr_text"], "Обнаружены нарушения требований.")
+
+    def test_oversize_spoken_result_stays_in_its_original_transcript(self):
+        speech = (
+            "Обнаружены нарушения требований "
+            + ("в отчёте версии предварительного монтажа, " * 8)
+            + "но при перепроверке нарушений не обнаружили."
+        )
+        source = {"scene_id": 1, "start": 12, "audio_transcript": speech,
+                  "ocr_text": "Обнаружены нарушения требований."}
+        for claim in ("", "Комиссия подтвердила результат.", speech):
+            with self.subTest(omitted=not claim, exact=claim == speech):
+                output = {"executive_summary": "Синтетический отчёт.", "topics": [],
+                          "key_points": [{"scene_id": 1, "text": claim}] if claim else []}
+                scenes = [copy.deepcopy(source)]
+                result = core.postprocess_text_llm_payload(output, scenes)
+                self.assertEqual(result["key_points"], [])
+                desc = result["scene_enrichment"][0]["improved_description"]
+                self.assertIn("в исходном транскрипте", desc)
+                self.assertNotIn(speech[:100], desc)
+                self.assertEqual(scenes, [source])
+
+    def test_related_scene_enrichment_cannot_replace_a_complete_spoken_correction(self):
+        initial = "Проверка обнаружила нарушения."
+        speech = (
+            initial + " Речь шла об отчёте, который подготовили для обсуждения на комиссии. "
+            + "Повторная проверка не подтвердила этот вывод."
+        )
+        scenes = [{"scene_id": sid, "start": sid * 12, "audio_transcript": speech}
+                  for sid in (1, 2)]
+        payload = {
+            "executive_summary": "Синтетический отчёт.",
+            "topics": [],
+            "key_points": [{"scene_id": 2, "text": "Первоначальный результат признали окончательным."}],
+            "scene_enrichment": [{"scene_id": 2, "topic": "Результат проверки", "key_points": [initial]}],
+        }
+        result = core.postprocess_text_llm_payload(payload, scenes)
+        self.assertTrue(result["key_points"])
+        for point in result["key_points"]:
+            self.assertIn(f"«{speech.rstrip('.')}»", point["text"])
+            self.assertEqual(point["evidence"], ["speech"])
+
     def test_standard_number_remains_as_in_generic_report(self):
         result = self._run()
         self.assertIn("СП 1.13.130.2020", result["executive_summary"])
