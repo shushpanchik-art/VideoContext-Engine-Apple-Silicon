@@ -331,7 +331,8 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         src = _field_sources(seg)
         enrich = enrich_by_id.get(sid, {})
         candidate = ""
-        if src["speech"] and result_cues.search(src["speech"]):
+        spoken_result = result_cues.search(src["speech"]) is not None
+        if spoken_result:
             candidate = "В речи сообщается: «" + _compact(src["speech"], 170).strip(" .;:") + "»."
         elif src["speech"] and technical_cues.search(src["speech"]) and len(src["speech"]) <= 220:
             candidate = _compact(src["speech"].rstrip(" .;:—–"), 220)
@@ -339,7 +340,8 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             alt = next((str(p).strip() for p in enrich.get("key_points", []) if str(p).strip() and _get_supported_sources(str(p), seg)), "")
             candidate = alt or ""
         if candidate:
-            supported = _get_supported_sources(candidate, seg)
+            # The wrapper is ours. Its quoted text comes straight from this scene's speech.
+            supported = ["speech"] if spoken_result else _get_supported_sources(candidate, seg)
             if supported:
                 clean_points[sid] = {"scene_id": sid, "time": format_text_llm_scene_timestamp(seg.get("start", 0)), "text": candidate, "evidence": supported}
 

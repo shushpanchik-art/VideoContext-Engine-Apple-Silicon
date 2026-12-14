@@ -116,6 +116,21 @@ class TextCoreGoldenTests(unittest.TestCase):
         self.assertEqual(points[4]["text"], statements[3])
         self.assertEqual(points[4]["evidence"], ["ocr"])
 
+    def test_recovers_omitted_spoken_result_with_its_original_negation(self):
+        speech = "Проверка завершилась: нарушения требований не обнаружены."
+        scenes = [
+            {"scene_id": 1, "start": 12, "audio_transcript": speech},
+            {"scene_id": 2, "start": 23, "ocr_text": "Обнаружены нарушения требований."},
+        ]
+        output = {"executive_summary": "Синтетический отчёт.", "topics": [], "key_points": []}
+        result = core.postprocess_text_llm_payload(output, scenes)
+        self.assertEqual(result["key_points"], [{
+            "scene_id": 1,
+            "time": "00:00:12",
+            "text": f"В речи сообщается: «{speech.rstrip('.')}».",
+            "evidence": ["speech"],
+        }])
+
     def test_standard_number_remains_as_in_generic_report(self):
         result = self._run()
         self.assertIn("СП 1.13.130.2020", result["executive_summary"])
