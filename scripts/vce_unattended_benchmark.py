@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 """Unattended one-factor-at-a-time VCE benchmark. Does not edit local VCE settings."""
 from __future__ import annotations
+import io
+import os
 import argparse, datetime as dt, hashlib, http.client, json, math, mimetypes, pathlib, re, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -49,20 +51,43 @@ def post_form(url, fields, timeout=60, file_path=None, file_field="video_file"):
         if file_path is not None and k == file_field:
             continue
         chunks += [f"--{boundary}\r\n".encode(), f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode(), str(v).encode("utf-8"), b"\r\n"]
-    if file_path is not None:
-        path = pathlib.Path(file_path)
-        media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        # Use a stable ASCII upload filename to avoid multipart header issues with emoji filenames.
-        chunks += [
-            f"--{boundary}\r\n".encode(),
-            f'Content-Disposition: form-data; name="{file_field}"; filename="benchmark_video{path.suffix.lower()}"\r\n'.encode("ascii"),
-            f"Content-Type: {media_type}\r\n\r\n".encode("ascii"),
-            path.read_bytes(),
-            b"\r\n",
-        ]
-    chunks += [f"--{boundary}--\r\n".encode()]
-    req=urllib.request.Request(url, data=b"".join(chunks), headers={"Content-Type":f"multipart/form-data; boundary={boundary}", "Accept":"application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r: return json.loads(r.read().decode("utf-8"))
+    end = f"--{boundary}--\r\n".encode()
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Accept": "application/json"}
+
+    def send(body):
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    if file_path is None:
+        return send(b"".join(chunks) + end)
+
+    path = pathlib.Path(file_path)
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    # Use a stable ASCII upload filename to avoid multipart header issues with emoji filenames.
+    chunks += [
+        f"--{boundary}\r\n".encode(),
+        f'Content-Disposition: form-data; name="{file_field}"; filename="benchmark_video{path.suffix.lower()}"\r\n'.encode("ascii"),
+        f"Content-Type: {media_type}\r\n\r\n".encode("ascii"),
+    ]
+    tail = b"\r\n" + end
+
+    def body(source, remaining):
+        yield from chunks
+        while remaining:
+            part = source.read(min(remaining, io.DEFAULT_BUFFER_SIZE))
+            if not part:
+                raise OSError("Видео закончилось раньше заявленного размера.")
+            remaining -= len(part)
+            yield part
+        yield tail
+
+    with path.open("rb") as source:
+        size = os.fstat(source.fileno()).st_size
+        headers["Content-Length"] = str(sum(map(len, chunks)) + size + len(tail))
+        return send(body(source, size))
+
+
 def five_values(key, current, schema=None):
     lo, hi, defaults = PARAMS[key]
     schema = schema or {}
@@ -334,29 +359,31 @@ def main():
     )
     print("Результаты будут храниться только локально:", results_dir)
 
-    records = []
+    attempted = completed = 0
     for index, (name, overrides) in enumerate(plan, 1):
         print(f"[{index}/{len(plan)}] {name} — {now()}", flush=True)
         out, record = run_one(
             name, overrides, current, props, video, results_dir, index, len(plan), run_id, base_url
         )
         print(f"  -> {record['status']} ({record['duration_seconds']}s); сохранено {out.name}", flush=True)
-        records.append(record)
+        attempted += 1
+        completed += record["status"] == "completed"
         if record.get("request_outcome") == "unknown":
             print("Исход запроса неизвестен; следующие прогоны не запущены.", file=sys.stderr)
             break
         if index == 1 and record["status"] != "completed":
             print("Baseline завершился ошибкой; остальные прогоны не запущены.", file=sys.stderr)
             break
+        del record  # Full responses are already persisted by run_one.
 
     summary = {
         "run_id": run_id,
         "finished_at": now(),
         "total_runs": len(plan),
-        "attempted": len(records),
-        "completed": sum(record["status"] == "completed" for record in records),
-        "errors": sum(record["status"] != "completed" for record in records),
-        "not_run": len(plan) - len(records),
+        "attempted": attempted,
+        "completed": completed,
+        "errors": attempted - completed,
+        "not_run": len(plan) - attempted,
         "storage": "local_only",
     }
     (results_dir / "summary.json").write_text(
