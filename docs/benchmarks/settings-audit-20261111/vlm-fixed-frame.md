@@ -29,7 +29,7 @@ All 54 responses parsed and matched the expected JSON schema despite the semanti
 - Prompt variant 1280: median 15.531 seconds; range 11.813–19.152.
 - Baseline 1536: median 16.371 seconds; range 14.073–23.043.
 
-Across 18 matched frame/repetition pairs, the prompt variant has median delta +1.463 seconds and median ratio 1.110 versus baseline; it is faster in 7/18 pairs. Resolution 1536 has median delta +2.250 seconds and median ratio 1.171; it is slower in all 18/18 pairs. These paired medians are not differences or ratios of the overall medians.
+Across 18 matched frame/repetition pairs, the prompt variant has median delta +1.463 seconds and median ratio 1.110 versus baseline; it is faster in 7/18 pairs. Resolution 1536 has median delta +2.251 seconds and median ratio 1.171; it is slower in all 18/18 pairs. These paired medians are not differences or ratios of the overall medians.
 
 These are synchronized describe-scene call wall times, including variable output lengths, not pure image-encoder throughput or full-video duration. Model loading was measured separately at 4.666 seconds; the full session took approximately 861.4 seconds. Matched seeds control assignment, not identical random trajectories under different prompts or resolutions.
 
