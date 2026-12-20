@@ -1,10 +1,17 @@
 """Checks shared by the local runners for the VCE analysis API."""
+import html
 import math
 
 
 TRUE_VALUES = frozenset({"true", "1", "t", "yes", "y", "on"})
 FALSE_VALUES = frozenset({"false", "0", "f", "no", "n", "off"})
 FAILED_STATUSES = frozenset({"failed", "error", "cancelled", "canceled", "stopped", "partial", "incomplete"})
+
+
+def markdown_profile(value):
+    """Keep a profile label within one Markdown table cell."""
+    text = html.escape(str(value), quote=False)
+    return "<br>".join(text.splitlines()).replace("|", "&#124;")
 
 
 def form_boolean(value):

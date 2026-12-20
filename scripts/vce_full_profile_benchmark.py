@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vce_core.benchmark_contract import FAILED_STATUSES, analysis_response_problem, required_stage_problem
+from vce_core.benchmark_contract import FAILED_STATUSES, analysis_response_problem, markdown_profile, required_stage_problem
 
 DEFAULT_VIDEO = Path.home() / "Downloads" / "video.mp4"  # override via --video or VCE_VIDEO_PATH
 DEFAULT_PROJECT = Path(__file__).resolve().parents[1]
@@ -792,7 +792,7 @@ def make_markdown(run_id: str, manifest: dict[str, Any], results: list[dict[str,
         f"- Input: `{manifest.get('video_filename')}`; {manifest.get('video_size_mib')} MiB; duration: {manifest.get('video_duration_seconds') or 'unknown'} s",
         "- Storage: local only; no video, transcript, raw response or telemetry is uploaded to GitHub.", "",
         "## Сравнение прогонов", "",
-        "| Профиль | Статус | Wall, с | VCE, с | Сцен | Слов Whisper | VLM, с | Whisper, с | Apple OCR, с | FFmpeg OCR, с | Qwen3.5, с | CPU||GPU overlap, с | Ошибки |",
+        "| Профиль | Статус | Wall, с | VCE, с | Сцен | Слов Whisper | VLM, с | Whisper, с | Apple OCR, с | FFmpeg OCR, с | Qwen3.5, с | CPU/GPU overlap, с | Ошибки |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     def val(item: dict[str, Any], key: str) -> str:
@@ -800,7 +800,7 @@ def make_markdown(run_id: str, manifest: dict[str, Any], results: list[dict[str,
         return f"{x:.1f}" if isinstance(x, (int, float)) else "—"
     for r in results:
         lines.append("| {label} | {status} | {wall} | {vce} | {scenes} | {words} | {vlm} | {whisper} | {apple} | {ffmpeg} | {llm} | {overlap} | {errors} |".format(
-            label=r.get("label", r.get("profile")), status=r.get("status"),
+            label=markdown_profile(r.get("label", r.get("profile"))), status=r.get("status"),
             wall=f"{r.get('client_wall_seconds'):.1f}" if isinstance(r.get("client_wall_seconds"), (int,float)) else "—",
             vce=f"{r.get('vce_process_seconds'):.1f}" if isinstance(r.get("vce_process_seconds"), (int,float)) else "—",
             scenes=r.get("scene_count", "—"), words=r.get("transcript_words", "—"),
@@ -811,7 +811,7 @@ def make_markdown(run_id: str, manifest: dict[str, Any], results: list[dict[str,
         ps = r.get("process_summary", {})
         avg, maxv = r.get("gpu_residency_system_avg_percent"), r.get("gpu_residency_system_max_percent")
         gpu = f"{avg}/{maxv}" if avg is not None else "—"
-        lines.append(f"| {r.get('profile')} | {ps.get('max_sampled_process_tree_cpu_percent_sum','—')} | {ps.get('max_sampled_process_tree_rss_mib_sum','—')} | {r.get('powermetrics_sample_count',0)} | {gpu} |")
+        lines.append(f"| {markdown_profile(r.get('profile'))} | {ps.get('max_sampled_process_tree_cpu_percent_sum','—')} | {ps.get('max_sampled_process_tree_rss_mib_sum','—')} | {r.get('powermetrics_sample_count',0)} | {gpu} |")
     lines += ["", "*GPU residency собирается `powermetrics` на уровне всей системы и не может быть приписана конкретно PID движка. Если permission отсутствует, значение будет пустым.*", "", "## Что реально выполняется на каком устройстве", "",
         "| Этап | Путь исполнения по текущему коду | Ускорение / доказательство |", "|---|---|---|",
         "| Детекция сцен | CPU | OpenCV; stage timer `scene_detection_seconds` |",

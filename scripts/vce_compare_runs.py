@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vce_core.benchmark_contract import (
-    FALSE_VALUES, TRUE_VALUES, analysis_response_problem, required_stage_problem,
+    FALSE_VALUES, TRUE_VALUES, analysis_response_problem, markdown_profile, required_stage_problem,
 )
 
 FIELDS = {
@@ -475,6 +475,7 @@ def write_comparison(out_dir, video_path, results):
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     cards = []
+    details = []
     for item in results:
         payload = item.get("payload", {})
         meta = payload.get("meta", {}) if isinstance(payload, dict) else {}
@@ -488,7 +489,7 @@ def write_comparison(out_dir, video_path, results):
         apple_ocr = f"{stage_values['Apple OCR']:.1f}" if "Apple OCR" in stage_values else "—"
         ffmpeg_ocr = f"{stage_values['FFmpeg/Tesseract OCR']:.1f}" if "FFmpeg/Tesseract OCR" in stage_values else "—"
         text_llm_time = f"{stage_values['Qwen3.5 text']:.1f}" if "Qwen3.5 text" in stage_values else "—"
-        table.append(f"| {item['name']} | {item['status']} | {api_time} | {elapsed} | {whisper} | {vlm} | {apple_ocr} | {ffmpeg_ocr} | {text_llm_time} | {scenes} | runs/{item['slug']} |")
+        table.append(f"| {markdown_profile(item['name'])} | {item['status']} | {api_time} | {elapsed} | {whisper} | {vlm} | {apple_ocr} | {ffmpeg_ocr} | {text_llm_time} | {scenes} | runs/{item['slug']} |")
         name = html.escape(item["name"])
         setting_text = html.escape(json.dumps(item.get("effective_settings", {}), ensure_ascii=False, indent=2))
         if item["status"] in {"ok", "incomplete"}:
@@ -521,17 +522,18 @@ def write_comparison(out_dir, video_path, results):
                 + error + '</pre><details><summary>Настройки запуска</summary><pre>'
                 + setting_text + '</pre></details></section>'
             )
-        table += ["", f"## {item['name']}", ""]
+        details += ["", f"## {item['name']}", ""]
         if item["status"] in {"ok", "incomplete"}:
             if item["status"] == "incomplete":
-                table += [f"- Неполный результат: {item.get('error', '')}"]
-            table += [
+                details += [f"- Неполный результат: {item.get('error', '')}"]
+            details += [
                 f"- Результат: runs/{item['slug']}/report.txt",
                 f"- Полный JSON: runs/{item['slug']}/result.json",
                 f"- Настройки: runs/{item['slug']}/settings.json", "",
             ]
         else:
-            table += [f"- Ошибка: {item.get('error', 'неизвестная ошибка')}", ""]
+            details += [f"- Ошибка: {item.get('error', 'неизвестная ошибка')}", ""]
+    table.extend(details)
     (out_dir / "comparison.md").write_text("\n".join(table) + "\n", encoding="utf-8")
     page = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Сравнение запусков VCE</title>
