@@ -590,7 +590,8 @@ run1_exit = int(run1)
 run2_exit = int(run2)
 preflight_exit_code = int(preflight_exit)
 diagnostic_only = bool(int(diagnostic_flag))
-def read_ocr_cache_enabled(run_dir, backend):
+# Compare common inputs, excluding only per-request identity and backend selectors.
+def read_comparison_inputs(run_dir, backend):
     root = Path(run_dir).resolve()
     summaries = list(root.glob("watchdog_*/watchdog_summary.json"))
     if len(summaries) != 1:
@@ -605,14 +606,47 @@ def read_ocr_cache_enabled(run_dir, backend):
         restore = json.loads((observation / "settings_restore.json").read_bytes())
         if request.get("inference_backend") != backend or restore.get("status") not in {"restored", "not_needed"}:
             return None
-        value = request["effective_fields"]["enable_ocr_cache"]
-        return value if type(value) is bool else None
-    except (OSError, ValueError, TypeError, KeyError):
+        meta = json.loads((observation / "run_metadata.json").read_bytes())
+        fields = request["effective_fields"]
+        settings = request["backend_settings"]
+        active = json.loads((observation / "active_server_settings_snapshot.json").read_bytes())
+        if not all(isinstance(item, dict) for item in (fields, settings, active, meta)):
+            return None
+        job = request["job_id"]
+        if (not isinstance(job, str) or not job or meta["job_id"] != job or fields.get("job_id", job) != job
+                or meta["observer_profile"] != "nsrspec" or meta["inference_backend"] != backend
+                or fields.get("inference_backend", backend) != backend
+                or settings["inference_backend"] != backend or active["inference_backend"] != backend):
+            return None
+        cache = fields["enable_ocr_cache"]
+        if type(cache) is not bool:
+            return None
+        digest = meta["video_sha256"]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest.lower()):
+            return None
+        selectors = {"inference_backend", "llama_cpp_vlm_model", "llama_cpp_vlm_mmproj",
+                     "llama_cpp_text_llm_model", "llama_cpp_text_context"}
+        # This text LLM prompt is consumed from persisted settings rather than a
+        # multipart field; the current settings endpoint always exposes it.
+        name_prompt = "text_llm_name_reconciliation_prompt"
+        if not isinstance(active.get(name_prompt), str):
+            return None
+        common = {
+            "form": {k: v for k, v in fields.items() if k not in {"job_id", "inference_backend"}},
+            "profile": {k: v for k, v in settings.items() if k not in selectors},
+            "persisted": {k: active[k] for k in ("visual_user_prompt", "summary_user_prompt", name_prompt)
+                          if k in active},
+        }
+        return cache, digest.lower(), json.dumps(common, sort_keys=True)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
 
-ocr_cache_run1 = read_ocr_cache_enabled(run1_dir, "mlx_metal")
-ocr_cache_run2 = read_ocr_cache_enabled(run2_dir, "llama_cpp_metal")
-ocr_cache_values_match = ocr_cache_run1 is not None and ocr_cache_run1 == ocr_cache_run2
+first = read_comparison_inputs(run1_dir, "mlx_metal")
+second = read_comparison_inputs(run2_dir, "llama_cpp_metal")
+pair_present = first is not None and second is not None
+ocr_cache_values_match = pair_present and first[0] == second[0]
+video_sha256_match = pair_present and first[1] == second[1]
+comparison_parameters_match = pair_present and first[2] == second[2]
 if preflight_exit_code != 0:
     run2_skipped_reason = "MTMD real-model preflight failed; neither analysis pass was submitted."
 elif run1_exit != 0 and not diagnostic_only:
@@ -627,7 +661,19 @@ data = {
     "video_path": video_path,
     "baseline_gate_for_llama_cpp": not diagnostic_only,
     "diagnostic_only": diagnostic_only,
-    "comparison_result_valid": preflight_exit_code == 0 and run1_exit == 0 and run2_exit == 0 and not diagnostic_only and ocr_cache_values_match,
+    "comparison_result_valid": (preflight_exit_code == 0 and run1_exit == 0 and run2_exit == 0
+                                and not diagnostic_only and ocr_cache_values_match
+                                and video_sha256_match and comparison_parameters_match),
+    "comparison_receipts_complete": pair_present,
+    "video_sha256_match": video_sha256_match,
+    "comparison_parameters_match": comparison_parameters_match,
+    "ocr_cache_state_match": None,
+    "ocr_cache_note": "Equal flags do not establish equal cache contents or hits. The observer has no per-run OCR hit/miss data.",
+    "comparison_inputs_note": ("Matching SHA-256 covers the video bytes buffered for the two POSTs. "
+                               "The comparison uses recorded request fields, the common profile and the listed "
+                               "persisted prompts when exposed by the settings API; it does not attest "
+                               "unexposed server settings or backend execution. ffprobe duration is read separately "
+                               "from the source path and is not bound to the uploaded bytes."),
     "ocr_cache_values_match": ocr_cache_values_match,
     "mtmd_preflight_exit_code": preflight_exit_code,
     "mtmd_preflight_report": "mtmd_context_preflight.json",
@@ -636,7 +682,7 @@ data = {
         {"pass": 2, "inference_backend": "llama_cpp_metal", "role": "diagnostic-only" if diagnostic_only else "comparison backend", "exit_code": run2_exit, "directory": "run2_llama_cpp_metal", "skipped_reason": run2_skipped_reason},
     ],
     "settings_restored": True,
-    "ocr_cache_enabled_during_runs": ocr_cache_run1 if ocr_cache_values_match else None,
+    "ocr_cache_enabled_during_runs": first[0] if ocr_cache_values_match else None,
     "note": ("Diagnostic-only llama.cpp run after an unsuccessful MLX baseline; no A/B winner may be declared. " if diagnostic_only else "Both passes use the explicit nsrspec comparison profile. ") + "Original API settings are restored and verified. GGUF selectors are only in llama_cpp_*; vlm_model/text_llm_model remain MLX identifiers."
 }
 Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

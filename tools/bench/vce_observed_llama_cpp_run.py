@@ -358,7 +358,8 @@ def validate_prompt_limits(fields: dict[str, Any], properties: dict[str, Any]) -
     return problems
 
 
-def multipart_body(fields: dict[str, Any], video_path: Path, boundary: str, job_id: str) -> bytes:
+def multipart_body(fields: dict[str, Any], video_path: Path, boundary: str, job_id: str,
+                   *, media: bytes | None = None) -> bytes:
     chunks: list[bytes] = []
     marker = boundary.encode("ascii")
 
@@ -383,7 +384,7 @@ def multipart_body(fields: dict[str, Any], video_path: Path, boundary: str, job_
         b"--" + marker + b"\r\n",
         f'Content-Disposition: form-data; name="video_file"; filename="{safe_filename}"\r\n'.encode("ascii"),
         b"Content-Type: video/mp4\r\n\r\n",
-        video_path.read_bytes(),
+        video_path.read_bytes() if media is None else media,
         b"\r\n--" + marker + b"--\r\n",
     ])
     return b"".join(chunks)
@@ -865,7 +866,12 @@ def observe(args, video, settings_path, run_dir, settings, backend_settings, lla
     fields_for_upload = dict(fields)
     fields_for_upload.pop("video_file", None)
     boundary = "----VCEObserved" + uuid.uuid4().hex
-    body = multipart_body(fields_for_upload, video, boundary, job_id)
+    # Record the bytes included in the request, even if the path changes later.
+    media = video.read_bytes()
+    video_size = len(media)
+    video_digest = hashlib.sha256(media).hexdigest()
+    body = multipart_body(fields_for_upload, video, boundary, job_id, media=media)
+    del media
     log_path = find_log(args.server_log)
     log_offset = log_path.stat().st_size if log_path else 0
     pids = get_listener_pids(args.api_url)
@@ -876,9 +882,9 @@ def observe(args, video, settings_path, run_dir, settings, backend_settings, lla
         "started_at": started_at,
         "video_path": str(video),
         "video_name": video.name,
-        "video_bytes": video.stat().st_size,
-        "video_mib": round(video.stat().st_size / (1024 * 1024), 3),
-        "video_sha256": sha256_file(video),
+        "video_bytes": video_size,
+        "video_mib": round(video_size / (1024 * 1024), 3),
+        "video_sha256": video_digest,
         "video_duration_seconds_ffprobe": video_duration,
         "settings_path": str(settings_path),
         "settings_sha256": sha256_file(settings_path),
