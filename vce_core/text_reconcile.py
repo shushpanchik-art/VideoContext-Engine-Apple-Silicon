@@ -359,9 +359,16 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
                 evidence = ["speech"]
             else:
                 kind = "ocr" if src["ocr"] else "visual"
-                # Do not turn a long OCR dump into a key point; use a short first sentence/line.
-                compact_source = re.sub(r"\[Кадр\s+[^\]]+\]\s*", "", src[kind], flags=re.I)
-                compact_source = re.split(r"[\n.!?]+", compact_source, maxsplit=1)[0].strip()
+                if kind == "ocr":
+                    # Punctuation can be part of a measured value or version.
+                    # Preserve an entire source row, or do not derive a fact.
+                    ocr = re.sub(r"(?mi)^\[Кадр[ \t]+[^\]\n]+\][ \t]*", "", src[kind])
+                    compact_source = next((line.strip() for line in ocr.splitlines() if line.strip()), "")
+                    if "ocr" not in _get_supported_sources(compact_source, seg):
+                        continue
+                else:
+                    compact_source = re.sub(r"\[Кадр\s+[^\]]+\]\s*", "", src[kind], flags=re.I)
+                    compact_source = re.split(r"[\n.!?]+", compact_source, maxsplit=1)[0].strip()
                 if not compact_source or len(compact_source) > 220:
                     continue
                 text_value = _compact(compact_source, 220)

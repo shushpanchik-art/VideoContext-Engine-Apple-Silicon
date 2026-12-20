@@ -11,10 +11,12 @@ mistakes the chain is supposed to repair.
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import unittest
 from pathlib import Path
+from typing import Any, Dict
 
 from vce_core import text_reconcile as core
 
@@ -57,6 +59,36 @@ class TextCoreGoldenTests(unittest.TestCase):
 
 
     # ---- the individual repairs the chain must keep doing ----
+
+    def test_unsupported_claim_keeps_full_ocr_row_in_json_and_txt(self):
+        engine = ROOT / "VideoContextEngine_v3.19.py"
+        formatter = next(node for node in ast.parse(engine.read_text()).body
+                         if getattr(node, "name", None) == "format_text_llm_report")
+        formatter_globals = {"Any": Any, "Dict": Dict, "VCE_INFERENCE_BACKEND_LLAMA_CPP": "llama.cpp",
+                             "VCE_INFERENCE_BACKEND_MLX": "mlx"}
+        exec(compile(ast.Module(body=[formatter], type_ignores=[]), str(engine), "exec"),
+             formatter_globals)
+        export = formatter_globals[formatter.name]
+        claim = "Комиссия подтвердила превышение."
+        for row in ("Давление: 3.14 МПа", "Температура: −5,25 °C", "Время: 10:42:09",
+                    "Версия: 2.8.4", "Допуск: +0.02 мм."):
+            with self.subTest(row=row):
+                scene = {"scene_id": 1, "start": 12, "ocr_text": "[Кадр 12.00 с]\n" + row + "\nПримечания"}
+                original = copy.deepcopy(scene)
+                result = core.postprocess_text_llm_payload(
+                    {"key_points": [{"scene_id": 1, "text": claim}]}, [scene])
+                self.assertEqual(result["key_points"], [
+                    {"scene_id": 1, "time": "00:00:12", "evidence": ["ocr"], "text": row}
+                ])
+                self.assertIn(f"- [00:00:12] {row}\n", export(result))
+                self.assertEqual(scene, original)
+
+    def test_fallback_does_not_create_a_fact_from_a_prefix_of_an_overlong_ocr_row(self):
+        row = "Давление: 3.14 МПа. " + "Оговорка к измерению. " * 12
+        scene = {"scene_id": 1, "start": 12, "ocr_text": "[Кадр 12.00 с]\n" + row}
+        result = core.postprocess_text_llm_payload(
+            {"key_points": [{"scene_id": 1, "text": "Предел достигнут."}]}, [scene])
+        self.assertEqual(result["key_points"], [])
 
     def test_duplicate_key_points_are_collapsed(self):
         result = self._run()
