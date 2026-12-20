@@ -604,6 +604,7 @@ def run_one(
     key: str, label: str, overrides: dict[str, Any], base_fields: dict[str, Any], properties: dict[str, Any],
     api_url: str, video: Path, run_root: Path, log_path: ServerLog | None, port: int, poll_seconds: float,
     pow_cmd: list[str] | None, pow_mode: str, progress_template: str, index: int, total: int,
+    *, unresolved: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     run_dir = run_root / f"{index:02d}_{key}"
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -703,6 +704,13 @@ def run_one(
         raise
     finally:
         worker.join(timeout=2)
+        # Preserve the existing stop-on-unknown decision even if the monitor
+        # or a later local write fails before run_one can return its record.
+        if unresolved is not None and (not state["done"] or state["transport_error"] or state["http_status"] is None):
+            unresolved.update(
+                job_id=job_id, request_outcome="unknown",
+                transport_error=state["transport_error"] or "HTTP completion not confirmed after monitor failure.",
+            )
         elapsed_total = time.monotonic() - started
         if log_path and not log_issue:
             _, log_issue = drain_server_log(log_path, last_log_offset, server_log_delta, get_listener_pids(port))
@@ -963,18 +971,20 @@ def main() -> int:
     results: list[dict[str, Any]] = []
     all_stage_rows: list[dict[str, Any]] = []
     for index, (key, label, overrides) in enumerate(plan, 1):
+        unresolved: dict[str, Any] = {}
         try:
-            record = run_one(key, label, overrides, base_fields, properties, api_url, video, run_root, log_path, port, args.interval, pow_cmd, pow_mode, progress_template, index, len(plan))
+            record = run_one(key, label, overrides, base_fields, properties, api_url, video, run_root, log_path, port, args.interval, pow_cmd, pow_mode, progress_template, index, len(plan), unresolved=unresolved)
         except KeyboardInterrupt:
             print("\nПрервано пользователем. Проверьте VCE UI: серверная задача может ещё работать.", file=sys.stderr)
             raise
         except Exception as exc:
-            error = {"profile": key, "label": label, "status": "runner_error", "error": repr(exc), "traceback": traceback.format_exc(), "finished_at": now_iso()}
+            error = {"profile": key, "label": label, "status": "runner_error", "error": repr(exc), "traceback": traceback.format_exc(), "finished_at": now_iso(), **unresolved}
             json_write(run_root / f"{index:02d}_{key}_runner_error.json", error)
-            record = {"profile": key, "label": label, "status": "runner_error", "error_count": 1, "error_excerpt": [repr(exc)], "client_wall_seconds": None, "stage_seconds": {}, "process_summary": {}, "powermetrics_sample_count": 0}
+            record = {"profile": key, "label": label, "status": "runner_error", "error_count": 1, "error_excerpt": [repr(exc)], "client_wall_seconds": None, "stage_seconds": {}, "process_summary": {}, "powermetrics_sample_count": 0, **unresolved}
         results.append(record)
-        stage_path = Path(record.get("result_directory", "")) / "stage_rows.json"
-        if stage_path.is_file():
+        directory = record.get("result_directory")
+        stage_path = Path(directory) / "stage_rows.json" if directory else None
+        if stage_path is not None and stage_path.is_file():
             try:
                 all_stage_rows.extend(json.loads(stage_path.read_text(encoding="utf-8")))
             except Exception:
