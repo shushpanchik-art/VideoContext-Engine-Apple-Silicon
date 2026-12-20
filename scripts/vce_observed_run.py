@@ -28,6 +28,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vce_core.benchmark_contract import flatten_timing_metrics, skipped_stages
+
 DEFAULT_API = "http://127.0.0.1:7555"
 DEFAULT_SETTINGS = Path.home() / "VideoContext-Engine" / "videocontext_settings.json"
 FORM_EXCLUDE = {"video_file", "local_video_token", "video_url", "job_id"}
@@ -77,24 +80,6 @@ def encode_form_value(value: Any) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     return str(value)
-
-
-def flatten_timing_metrics(value: Any, prefix: str = "") -> list[tuple[str, float | int]]:
-    """Return numeric timing leaves while excluding booleans and unrelated counts."""
-    output: list[tuple[str, float | int]] = []
-    if isinstance(value, dict):
-        for key, item in value.items():
-            name = f"{prefix}.{key}" if prefix else str(key)
-            output.extend(flatten_timing_metrics(item, name))
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        low = prefix.lower()
-        timing_tokens = (
-            "time", "seconds", "duration", "latency", "overlap",
-            "worker_seconds", "wait_seconds",
-        )
-        if any(token in low for token in timing_tokens):
-            output.append((prefix, value))
-    return output
 
 
 def request_json(url: str, timeout: float = 10.0) -> tuple[int, Any]:
@@ -346,8 +331,7 @@ def save_timing_outputs(run_dir: Path, data: Any) -> dict[str, Any]:
         writer = csv.writer(f)
         writer.writerow(["metric", "value", "unit"])
         for name, value in rows:
-            unit = "seconds" if any(x in name.lower() for x in ("time", "seconds", "duration", "latency", "overlap")) else "count"
-            writer.writerow([name, value, unit])
+            writer.writerow([name, value, "seconds"])
     return timings
 
 
@@ -374,8 +358,7 @@ def print_timing_summary(data: Any, http_status: int | None, request_wall_second
             value = timings.get(section)
             if value is not None:
                 print(section + ":", json.dumps(value, ensure_ascii=False))
-    params = meta.get("params")
-    print("Ветви пропуска:", json.dumps(params.get("skipped", {}) if isinstance(params, dict) else {}, ensure_ascii=False))
+    print("Ветви пропуска:", json.dumps(skipped_stages(meta), ensure_ascii=False))
 
 
 def analysis_result_error(data: Any, fields: dict[str, Any]) -> str | None:

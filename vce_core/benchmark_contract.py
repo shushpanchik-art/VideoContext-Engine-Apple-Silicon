@@ -30,6 +30,31 @@ def form_properties(openapi, endpoint="/api/v1/analyze"):
     return {}
 
 
+def skipped_stages(meta):
+    """Use the response field even when empty. Older responses may nest it."""
+    if "skipped" in meta:
+        skipped = meta["skipped"]
+    else:
+        params = meta.get("params")
+        skipped = params.get("skipped") if isinstance(params, dict) else None
+    return skipped if isinstance(skipped, dict) else {}
+
+
+def flatten_timing_metrics(value, prefix=""):
+    """Return durations in seconds. Parent labels such as runtime carry no unit."""
+    if isinstance(value, dict):
+        rows = []
+        for key, item in value.items():
+            name = f"{prefix}.{key}" if prefix else str(key)
+            rows.extend(flatten_timing_metrics(item, name))
+        return rows
+    leaf = prefix.rsplit(".", 1)[-1].lower()
+    if (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and leaf.rsplit("_", 1)[-1] in {"time", "seconds", "duration", "latency", "overlap"}):
+        return [(prefix, value)]
+    return []
+
+
 def _positive(value):
     if type(value) is int:
         return value > 0
