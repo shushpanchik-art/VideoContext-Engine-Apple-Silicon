@@ -338,10 +338,15 @@ def _stage_times(payload):
     return stages
 
 
+def _enhanced_analysis(payload):
+    analysis = payload.get("enhanced_analysis") if isinstance(payload, dict) else None
+    return analysis if isinstance(analysis, dict) else {}
+
+
 def make_report(name, payload, elapsed):
     meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
     timings = meta.get("timings") if isinstance(meta.get("timings"), dict) else {}
-    enhanced = payload.get("enhanced_analysis") if isinstance(payload.get("enhanced_analysis"), dict) else {}
+    enhanced = _enhanced_analysis(payload)
     text_llm = payload.get("text_llm") if isinstance(payload.get("text_llm"), dict) else {}
     stages = _stage_times(payload)
     lines = [
@@ -490,7 +495,7 @@ def write_comparison(out_dir, video_path, results):
             result_label = '<p class="ok">Готово</p>' if item["status"] == "ok" else (
                 '<p class="fail">Неполный результат: ' + html.escape(item.get("error", "")) + '</p>'
             )
-            enhanced = payload.get("enhanced_analysis", {}) if isinstance(payload, dict) else {}
+            enhanced = _enhanced_analysis(payload)
             summary = enhanced.get("executive_summary") or meta.get("global_summary", "")
             report = html.escape(item.get("report_text", ""))
             summary_html = "<h3>Структурированный итог</h3><p>" + html.escape(str(summary)) + "</p>" if summary else ""
