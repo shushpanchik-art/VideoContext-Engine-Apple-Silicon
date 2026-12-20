@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Observe one local VCE analysis and collect runtime, process, memory and GPU evidence.
-
-This tool does not patch the running application, alter settings, or upload video/results.
-GPU power is system-wide evidence; it does not prove per-operator execution on Metal.
+"""Запускает новый анализ видео и собирает показатели процесса, памяти и GPU.
+Штатный наблюдатель отправляет видео выбранному API. В профиле current он может
+изменить backend и параметры GGUF для llama.cpp через POST. Профиль nsrspec
+дополнительно применяет настройки сравнения. Если исход запроса неизвестен,
+изменения могут сохраниться. Проверьте settings_restore.json в папке прогона.
+Активность GPU измеряется по всей системе.
 """
 from __future__ import annotations
 import argparse, datetime as dt, json, os, platform, re, shutil, signal, subprocess, sys, threading, time, urllib.request
@@ -519,6 +521,12 @@ def main() -> int:
     memory_path, power_path = out / "memory_samples.jsonl", out / "powermetrics_gpu_power.jsonl"
     mapping_path, stack_path = out / "runtime_mappings.jsonl", out / "stack_samples.jsonl"
     evidence_path, ps_debug_path = out / "runtime_evidence.jsonl", out / "ps_parser_diagnostics.jsonl"
+    note = (
+        "Штатный наблюдатель запускает новый анализ и может временно изменить настройки VCE через POST. "
+        "При неизвестном исходе изменения могут сохраниться. Проверьте settings_restore.json."
+        if runner.resolve() == DEFAULT_RUNNER.resolve() else
+        "Выбран другой наблюдатель. Его действия с настройками определяет указанный скрипт."
+    )
     config = {"started_at": now(), "platform": platform.platform(), "machine": platform.machine(),
               "python": sys.version, "video": str(video), "settings": str(settings), "runner": str(runner),
               "api_url": args.api_url, "inference_backend": args.inference_backend,
@@ -527,7 +535,7 @@ def main() -> int:
               "server_log_requested": args.server_log,
               "interval_seconds": args.interval, "powermetrics_requested": args.powermetrics,
               "sample_stacks": args.sample_stacks, "vmmap": args.vmmap,
-              "note": "The observer restores only the settings it changes and reports ambiguous custody without a retry."}
+              "note": note}
     (out / "watchdog_config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     endpoint = local_listener_endpoint(args.api_url)
     cmd = [sys.executable, str(runner), "--video", str(video), "--settings", str(settings),
@@ -541,6 +549,7 @@ def main() -> int:
     print("VCE Runtime Watchdog v2")
     print("Output:", out)
     print("Runner:", runner)
+    print(note, flush=True)
     print("GPU power sampler:", pow_mode if args.powermetrics else "disabled")
     print("Starting analysis; do not launch another job on this server.")
 

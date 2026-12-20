@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run one local VCE analysis while recording progress, server logs and host metrics.
-
-macOS-only observer. Applies the requested backend/OCR settings through the local API,
-then records the analysis. Full response/transcript remain local until the shell runner
-uploads the private forensic archive to Dropbox; nothing is uploaded to GitHub.
+"""Запускает новый анализ и отправляет видео выбранному API VCE.
+Если настройки отличаются, наблюдатель меняет их через POST и после завершения
+пытается восстановить исходные значения. При неизвестном исходе изменения могут
+сохраниться. Результат восстановления записывается в settings_restore.json.
+Отчёты остаются локально. Отправка архива в Dropbox предусмотрена только во
+внешнем A/B-скрипте при VCE_UPLOAD_PRIVATE_REPORTS=1 и настроенном получателе.
 """
 from __future__ import annotations
 
@@ -719,11 +720,11 @@ def main() -> int:
     parser.add_argument("--out-root", default=str(Path.home() / "Downloads" / "VCE_observed_runs"))
     parser.add_argument("--server-log", help="Путь к журналу этого прогона. Без параметра журнал не читается.")
     parser.add_argument("--interval", type=float, default=2.0, help="Интервал опроса прогресса/ресурсов в секундах.")
-    parser.add_argument("--profile", choices=("current", "nsrspec"), default="current", help="current сохраняет действующие настройки; nsrspec применяет воспроизводимый пресет.")
+    parser.add_argument("--profile", choices=("current", "nsrspec"), default="current", help="current выбирает backend и параметры GGUF для llama.cpp. nsrspec дополнительно задаёт профиль сравнения, включая Whisper и OCR.")
     parser.add_argument(
         "--inference-backend",
         choices=SUPPORTED_INFERENCE_BACKENDS,
-        help="Explicit backend for this A/B pass; both passes keep baseline_mps_sequential Whisper/MPS.",
+        help="Backend для этого запуска. Профиль nsrspec использует baseline_mps_sequential.",
     )
     args = parser.parse_args()
     if args.restore_settings_offline:
