@@ -25,7 +25,7 @@ CSV_FIELDS = [
     "video_seconds", "wall_seconds", "rtf", "stage_seconds_json",
     "reference_words", "hypothesis_words", "word_edits", "wer",
     "reference_characters", "hypothesis_characters", "character_edits", "cer",
-    "expected_term_count", "found_term_count", "term_recall", "missing_terms_json",
+    "expected_term_count", "found_term_count", "term_recall", "missing_terms_json", "skipped_json_branches",
 ]
 
 
@@ -75,6 +75,12 @@ def _path_from(base_dir: Path, value: Any, label: str) -> Path:
 
 def _read_json_pointer(root: Any, pointer: str) -> list[str]:
     """Read a JSON Pointer; '*' expands object values or list items."""
+    return _extract_fragments(root, pointer)[0]
+
+
+def _extract_fragments(root: Any, pointer: str) -> tuple[list[str], int]:
+    """Count unresolved branches once. Their unobserved subtree size is unknown."""
+    skipped = 0
     if pointer == "":
         nodes = [root]
     else:
@@ -85,6 +91,7 @@ def _read_json_pointer(root: Any, pointer: str) -> list[str]:
             token = token.replace("~1", "/").replace("~0", "~")
             next_nodes: list[Any] = []
             for node in nodes:
+                previous_size = len(next_nodes)
                 if token == "*":
                     if isinstance(node, dict):
                         next_nodes.extend(node.values())
@@ -94,6 +101,8 @@ def _read_json_pointer(root: Any, pointer: str) -> list[str]:
                     next_nodes.append(node[token])
                 elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
                     next_nodes.append(node[int(token)])
+                if len(next_nodes) == previous_size:
+                    skipped += 1
             if not next_nodes:
                 raise ValueError(f"JSON Pointer did not resolve at token {token!r}.")
             nodes = next_nodes
@@ -101,33 +110,37 @@ def _read_json_pointer(root: Any, pointer: str) -> list[str]:
     fragments: list[str] = []
 
     def collect(value: Any) -> None:
+        nonlocal skipped
         if isinstance(value, str):
             # Preserve an empty transcript as a valid output for silent/no-speech test cases.
             fragments.append(value.strip())
-        elif isinstance(value, list):
+        elif isinstance(value, list) and value:
             for item in value:
                 collect(item)
         elif isinstance(value, dict) and isinstance(value.get("text"), str):
             collect(value["text"])
+        else:
+            skipped += 1
 
     for node in nodes:
         collect(node)
     if not fragments:
         raise ValueError("The selected JSON Pointer contains no text strings.")
-    return fragments
+    return fragments, skipped
 
 
-def _load_hypothesis(record: dict[str, Any], base_dir: Path) -> tuple[str, str]:
+def _load_hypothesis(record: dict[str, Any], base_dir: Path) -> tuple[str, str, int]:
     if record.get("hypothesis_text_path"):
         path = _path_from(base_dir, record["hypothesis_text_path"], "hypothesis_text_path")
-        return path.read_text(encoding="utf-8-sig"), str(path)
+        return path.read_text(encoding="utf-8-sig"), str(path), 0
     if record.get("hypothesis_json_path"):
         pointer = record.get("hypothesis_json_pointer")
         if not isinstance(pointer, str):
             raise ValueError("hypothesis_json_path requires hypothesis_json_pointer.")
         path = _path_from(base_dir, record["hypothesis_json_path"], "hypothesis_json_path")
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
-        return " ".join(_read_json_pointer(payload, pointer)), str(path)
+        fragments, skipped = _extract_fragments(payload, pointer)
+        return " ".join(fragments), str(path), skipped
     raise ValueError("Each manifest record needs hypothesis_text_path or hypothesis_json_path + pointer.")
 
 
@@ -200,7 +213,7 @@ def load_manifest(path: Path) -> list[dict[str, Any]]:
             ref_path = _path_from(base_dir, record.get("reference_text_path"), "reference_text_path")
             try:
                 reference = ref_path.read_text(encoding="utf-8-sig")
-                hypothesis, hypothesis_source = _load_hypothesis(record, base_dir)
+                hypothesis, hypothesis_source, skipped = _load_hypothesis(record, base_dir)
             except FileNotFoundError as exc:
                 missing = str(getattr(exc, "filename", None) or exc)
                 raise ValueError(
@@ -227,6 +240,7 @@ def load_manifest(path: Path) -> list[dict[str, Any]]:
                 "hypothesis": hypothesis,
                 "reference_source": str(ref_path),
                 "hypothesis_source": hypothesis_source,
+                "skipped_json_branches": skipped,
                 "video_seconds": video_seconds,
                 "wall_seconds": wall_seconds,
                 "stage_seconds": stage_seconds,
@@ -318,7 +332,10 @@ def summarize(records: list[dict[str, Any]], baseline: str | None = None) -> dic
         }
         runs[run_id] = {
             "case_count": len(items),
+            "skipped_json_branches": sum(item.get("skipped_json_branches", 0) for item in items),
             "quality_case_count": sum(item["wer"] is not None for item in items),
+            **{f"{key}_case_count": sum(item[key] is not None for item in items)
+               for key in ("wer", "cer", "rtf", "term_recall", "wall_seconds")},
             "mean_wer": _round_metrics(_mean(item["wer"] for item in items)),
             "median_wer": _round_metrics(_median(item["wer"] for item in items)),
             "mean_cer": _round_metrics(_mean(item["cer"] for item in items)),
@@ -360,6 +377,9 @@ def summarize(records: list[dict[str, Any]], baseline: str | None = None) -> dic
                 "baseline": baseline,
                 "paired_case_count": len(paired),
                 "paired_quality_case_count": len(pairs_quality),
+                "paired_wer_case_count": len(pairs_quality),
+                "paired_cer_case_count": len(pairs_cer),
+                "paired_rtf_case_count": len(pairs_rtf),
                 "mean_wer_delta_candidate_minus_baseline": _round_metrics(_mean(b["wer"] - a["wer"] for a, b in pairs_quality)),
                 "mean_cer_delta_candidate_minus_baseline": _round_metrics(_mean(b["cer"] - a["cer"] for a, b in pairs_cer)),
                 "mean_rtf_delta_candidate_minus_baseline": _round_metrics(_mean(b["rtf"] - a["rtf"] for a, b in pairs_rtf)),
@@ -399,29 +419,40 @@ def write_outputs(records: list[dict[str, Any]], summary: dict[str, Any], out_di
         "WER/CER are lower-is-better. RTF = wall_seconds / video_seconds; below 1.0 means processing faster than real time.",
         "Empty reference transcripts are excluded from WER/CER aggregates. Stage times are recorded as provided and may overlap.",
         "",
-        "| Run | Cases | Mean WER | Mean CER | Mean term recall | Median RTF | Median wall (s) |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "Skipped JSON branches count unresolved selections. Empty strings are valid.",
+        "Counts in parentheses are the cases contributing to each statistic.",
+        "",
+        "| Run | Cases | Skipped JSON branches | Mean WER | Mean CER | Mean term recall | Median RTF | Median wall (s) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    stage_notes = []
     for run_id, item in summary["runs"].items():
-        fmt = lambda x: "—" if x is None else f"{x:.4f}"
-        lines.append(
-            f"| {run_id} | {item['case_count']} | {fmt(item['mean_wer'])} | {fmt(item['mean_cer'])} | "
-            f"{fmt(item['mean_term_recall'])} | {fmt(item['median_rtf'])} | {fmt(item['median_wall_seconds'])} |"
-        )
+        stats = []
+        for aggregate, metric in (("mean", "wer"), ("mean", "cer"), ("mean", "term_recall"),
+                                  ("median", "rtf"), ("median", "wall_seconds")):
+            value = item[f"{aggregate}_{metric}"]
+            count = item[f"{metric}_case_count"]
+            stats.append(f"{value:.4f} ({count})" if value is not None else "— (0)")
+        lines.append(f"| {run_id} | {item['case_count']} | {item['skipped_json_branches']} | "
+                     + " | ".join(stats) + " |")
         if item["median_stage_seconds"]:
             stages = ", ".join(f"{name}: {value:g}s" for name, value in item["median_stage_seconds"].items() if value is not None)
-            lines.extend(["", f"- **{run_id} median stage times:** {stages}"])
+            stage_notes.append(f"- **{run_id} median stage times:** {stages}")
+    if stage_notes:
+        lines.extend(["", *stage_notes])
     if summary["comparisons"]:
         lines.extend([
             "", "## Paired comparisons", "",
-            "| Candidate | Paired cases | Δ mean WER | Δ mean CER | Δ mean RTF | RTF change |",
-            "|---|---:|---:|---:|---:|---:|",
+            "| Candidate | Paired cases | WER pairs | CER pairs | RTF pairs | Δ mean WER | Δ mean CER | Δ mean RTF | RTF change |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for run_id, item in summary["comparisons"].items():
             fmt = lambda x: "—" if x is None else f"{x:+.4f}"
             rtf_pct = "—" if item["rtf_change_percent"] is None else f"{item['rtf_change_percent']:+.2f}%"
             lines.append(
-                f"| {run_id} | {item['paired_case_count']} | {fmt(item['mean_wer_delta_candidate_minus_baseline'])} | "
+                f"| {run_id} | {item['paired_case_count']} | {item['paired_wer_case_count']} | "
+                f"{item['paired_cer_case_count']} | {item['paired_rtf_case_count']} | "
+                f"{fmt(item['mean_wer_delta_candidate_minus_baseline'])} | "
                 f"{fmt(item['mean_cer_delta_candidate_minus_baseline'])} | {fmt(item['mean_rtf_delta_candidate_minus_baseline'])} | {rtf_pct} |"
             )
     lines.extend(["", "Detailed per-case metrics are in per_case.csv; machine-readable summary is in summary.json.", ""])
