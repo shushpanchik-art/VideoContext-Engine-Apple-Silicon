@@ -551,7 +551,7 @@ def main() -> int:
 
     response_state: dict[str, Any] = {
         "done": False, "http_status": None, "body": None,
-        "error": None, "request_start": None, "request_end": None,
+        "error": None, "request_start": None, "request_end": None, "http_wall_seconds": None,
     }
 
     def post_request() -> None:
@@ -567,12 +567,15 @@ def main() -> int:
             },
         )
         try:
+            http_started = time.monotonic()
             with urllib.request.urlopen(request, timeout=6 * 60 * 60) as response:
                 response_state["http_status"] = response.status
                 response_state["body"] = response.read()
+                response_state["http_wall_seconds"] = round(time.monotonic() - http_started, 3)
         except urllib.error.HTTPError as exc:
             response_state["http_status"] = exc.code
             response_state["body"] = exc.read()
+            response_state["http_wall_seconds"] = round(time.monotonic() - http_started, 3)
         except Exception as exc:
             response_state["error"] = repr(exc)
         finally:
@@ -674,6 +677,7 @@ def main() -> int:
     write_json(run_dir / "response_summary.json", {
         "http_status": response_state["http_status"],
         "client_wall_seconds": round(elapsed_total, 3),
+        "http_wall_seconds": response_state["http_wall_seconds"],
         "request_start": response_state["request_start"],
         "request_end": response_state["request_end"],
         "transport_error": response_state["error"],
@@ -686,6 +690,7 @@ def main() -> int:
     metadata.update({
         "ended_at": ended_at,
         "client_wall_seconds": round(elapsed_total, 3),
+        "http_wall_seconds": response_state["http_wall_seconds"],
         "http_status": response_state["http_status"],
         "transport_error": response_state["error"],
         "result_error": result_error,
@@ -709,7 +714,8 @@ def main() -> int:
         if any(p.lower() in str(item.get("line", "")).lower() for p in patterns)
     ]
     (run_dir / "server_log_key_lines.txt").write_text("\n".join(relevant) + ("\n" if relevant else ""), encoding="utf-8")
-    print_timing_summary(response_data, response_state["http_status"], elapsed_total)
+    print(f"Wall time наблюдателя: {elapsed_total:.3f} с")
+    print_timing_summary(response_data, response_state["http_status"], response_state["http_wall_seconds"])
     print("\n=== Наблюдение завершено ===")
     print("Результаты сохранены локально:", run_dir)
     print("Файлы: response.json, stage_timings.json/csv, progress_trace.jsonl, system_samples.jsonl, server_events.jsonl, server_log_key_lines.txt, run_metadata.json")
