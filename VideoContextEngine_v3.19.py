@@ -683,6 +683,7 @@ JOB_PROGRESS_PHASE_BOUNDS_COLD = {
 
 # Report post-processing lives in the importable, model-free core module so it can be
 # unit-tested without ML dependencies. The engine re-exports it for backward compatibility.
+from vce_core.ocr_s_frames import match as match_ocr_s_frames
 from vce_core.text_reconcile import (
     _text_llm_normalize_list,
     postprocess_text_llm_payload,
@@ -1588,7 +1589,13 @@ def sample_keyframes_for_scene(
         original_pil_img = Image.fromarray(cv2.cvtColor(frame.copy(), cv2.COLOR_BGR2RGB))
         frame = resize_keep_aspect(frame, base_res)
         pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        frames.append({"time": round(t, 2), "source_time": t, "image": pil_img, "original_image": original_pil_img})
+        # OpenCV reports the next frame position after a successful read.
+        next_index = float(cap.get(cv2.CAP_PROP_POS_FRAMES))
+        source_frame_index = int(next_index) - 1 if next_index > 0 and next_index.is_integer() else None
+        frames.append({
+            "time": round(t, 2), "source_time": t, "source_frame_index": source_frame_index,
+            "image": pil_img, "original_image": original_pil_img,
+        })
 
     return frames
 
@@ -5471,13 +5478,19 @@ async def analyze_video(
                                     max_frames=effective_keyframes,
                                 )
 
-                        if keyframes:
-                            selected_indices = None if _vce_ocr_s_selection is None else _vce_ocr_s_selection[idx]
-                            images = [kf["image"] for i, kf in enumerate(keyframes)
-                                      if selected_indices is None or i in selected_indices]
-                            if selected_indices is not None and first_frame_img is None and images:
+                        if _vce_ocr_s_selection is None:
+                            images = [kf["image"] for kf in keyframes]
+                        else:
+                            images, unavailable = match_ocr_s_frames(keyframes, _vce_ocr_s_selection[idx])
+                            _vce_ocr_s_report["unavailable"].extend(
+                                {"scene_id": scene_id, "source_time": ref.source_time,
+                                 "source_frame_index": ref.source_frame_index}
+                                for ref in unavailable
+                            )
+                            if first_frame_img is None and images:
                                 first_frame_img = images[0]
 
+                        if keyframes:
                             full_visual_prompt = BASE_VISUAL_PROMPT
                             if visual_user_prompt.strip():
                                 full_visual_prompt += (
