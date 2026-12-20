@@ -921,7 +921,7 @@ def observe(args, video, settings_path, run_dir, settings, backend_settings, lla
 
     response_state: dict[str, Any] = {
         "done": False, "http_status": None, "body": None,
-        "error": None, "request_start": None, "request_end": None,
+        "error": None, "request_start": None, "request_end": None, "http_wall_seconds": None,
     }
 
     def post_request() -> None:
@@ -938,12 +938,14 @@ def observe(args, video, settings_path, run_dir, settings, backend_settings, lla
                 },
             )
             try:
+                http_started = time.monotonic()
                 response = urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT)
             except urllib.error.HTTPError as error:
                 response = error
             with response:
                 response_state["http_status"] = response.status
                 response_state["body"] = response.read()
+                response_state["http_wall_seconds"] = round(time.monotonic() - http_started, 3)
             state["terminal"] = True
         except Exception as error:
             response_state["error"] = repr(error)
@@ -1050,6 +1052,7 @@ def observe(args, video, settings_path, run_dir, settings, backend_settings, lla
     write_json(run_dir / "response_summary.json", {
         "http_status": response_state["http_status"],
         "client_wall_seconds": round(elapsed_total, 3),
+        "http_wall_seconds": response_state["http_wall_seconds"],
         "request_outcome": "http_terminal" if state["terminal"] else "unknown",
         "request_start": response_state["request_start"],
         "request_end": response_state["request_end"],
@@ -1067,6 +1070,7 @@ def observe(args, video, settings_path, run_dir, settings, backend_settings, lla
     metadata.update({
         "ended_at": ended_at,
         "client_wall_seconds": round(elapsed_total, 3),
+        "http_wall_seconds": response_state["http_wall_seconds"],
         "http_status": response_state["http_status"],
         "transport_error": response_state["error"],
         "requested_inference_backend": args.inference_backend,
@@ -1117,7 +1121,8 @@ def observe(args, video, settings_path, run_dir, settings, backend_settings, lla
     response_summary = json.loads(response_summary_path.read_text(encoding="utf-8"))
     response_summary["runtime_verdict"] = failure_verdict
     write_json(response_summary_path, response_summary)
-    print_timing_summary(response_data, response_state["http_status"], elapsed_total)
+    print(f"Wall time наблюдателя: {elapsed_total:.3f} с")
+    print_timing_summary(response_data, response_state["http_status"], response_state["http_wall_seconds"])
     print("\n=== Наблюдение завершено ===")
     print("Результаты сохранены локально:", run_dir)
     print("Файлы: response.json, stage_timings.json/csv, progress_trace.jsonl, system_samples.jsonl, server_events.jsonl, server_log_key_lines.txt, run_metadata.json; text_llm_raw.txt создаётся при ошибке JSON")
