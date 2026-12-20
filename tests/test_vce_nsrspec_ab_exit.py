@@ -44,7 +44,11 @@ class NSRComparisonExitTests(unittest.TestCase):
                             observation = root / name
                         observation.mkdir(parents=True)
                         request = {"inference_backend": backend if value != "foreign_backend" else "mlx_metal",
-                                   "effective_fields": {"enable_ocr_cache": True if isinstance(value, str) else value}}
+                                   "effective_fields": {
+                                       "enable_ocr_cache": True if isinstance(value, str) else value,
+                                       "visual_user_prompt": "synthetic visual prompt",
+                                       "summary_user_prompt": "synthetic summary prompt",
+                                   }}
                         job = "fixture-" + backend
                         request.update(job_id=job, backend_settings={"inference_backend": backend})
                         (observation / "active_server_settings_snapshot.json").write_text(json.dumps({

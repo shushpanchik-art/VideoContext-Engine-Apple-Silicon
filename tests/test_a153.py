@@ -36,7 +36,8 @@ class Comparison(unittest.TestCase):
             self.write(run, "request_settings", dict(job_id=job, inference_backend=backend,
                        backend_settings=backend_fields, effective_fields=dict(job_id=job,
                        recognition_languages_json=["ru", "en"], inference_backend=backend,
-                       enable_ocr_cache=True, skip_visual=False, vlm_resolution=720)))
+                       enable_ocr_cache=True, skip_visual=False, vlm_resolution=720,
+                       visual_user_prompt="synthetic visual prompt", summary_user_prompt="synthetic summary prompt")))
             self.write(run, "active_server_settings_snapshot", dict(backend_fields, visual_user_prompt="original",
                        text_llm_name_reconciliation_prompt="synthetic name prompt"))
             self.write(run, "settings_restore", {"status": "restored"})
@@ -69,7 +70,9 @@ class Comparison(unittest.TestCase):
         return summary
 
     def test_same_media_different_job_and_backend(self):
-        self.finish(True)
+        result = self.finish(True)
+        self.assertEqual(result["comparison_input_evidence_status"], "verified_match")
+        self.assertEqual(result["comparison_missing_inputs"], {})
 
     def test_same_path_different_bytes(self):
         self.edit("run_metadata", video_sha256=hashlib.sha256(b"changed").hexdigest())
@@ -85,10 +88,48 @@ class Comparison(unittest.TestCase):
         self.edit("request_settings", effective_fields={"recognition_languages_json": ["en", "ru"]})
         self.assertFalse(self.finish(False)["comparison_parameters_match"])
 
-    def test_changed_persisted_prompt(self):
-        self.edit("active_server_settings_snapshot", visual_user_prompt="different synthetic prompt")
+    def test_changed_explicit_prompt(self):
+        self.edit("request_settings", effective_fields={"visual_user_prompt": "different synthetic prompt"})
         result = self.finish(False)
+        self.assertEqual(result["comparison_input_evidence_status"], "known_mismatch")
+        self.assertEqual(result["comparison_known_mismatches"], ["visual_user_prompt"])
         self.assertNotIn("different synthetic prompt", json.dumps(result))
+
+    def omit_analysis_prompts(self):
+        for folder in self.runs:
+            path = folder / "request_settings.json"
+            request = json.loads(path.read_text())
+            for key in ("visual_user_prompt", "summary_user_prompt"):
+                del request["effective_fields"][key]
+            self.write(folder, "request_settings", request)
+
+    def test_default_observer_is_incomplete_even_if_snapshot_has_prompt(self):
+        self.omit_analysis_prompts()
+        self.edit("active_server_settings_snapshot", summary_user_prompt="unsupported snapshot-only evidence")
+        result = self.finish(False)
+        self.assertTrue(result["comparison_receipts_complete"])
+        self.assertEqual(result["comparison_input_evidence_status"], "evidence_incomplete")
+        self.assertIsNone(result["comparison_parameters_match"])
+        self.assertTrue(result["video_sha256_match"])
+        self.assertEqual(result["comparison_known_mismatches"], [])
+        self.assertEqual(result["comparison_missing_inputs"], {
+            run: ["visual_user_prompt", "summary_user_prompt"] for run in ("run1", "run2")
+        })
+        self.assertNotIn("unsupported snapshot-only evidence", json.dumps(result))
+
+    def test_known_video_mismatch_kept_even_if_prompts_are_missing(self):
+        self.omit_analysis_prompts()
+        self.edit("run_metadata", video_sha256=hashlib.sha256(b"other").hexdigest())
+        result = self.finish(False)
+        self.assertEqual(result["comparison_input_evidence_status"], "known_mismatch")
+        self.assertEqual(result["comparison_known_mismatches"], ["video_sha256"])
+        self.assertIn("run1", result["comparison_missing_inputs"])
+
+    def test_empty_explicit_prompt_is_not_proof_of_effective_default(self):
+        self.edit("request_settings", effective_fields={"summary_user_prompt": ""})
+        result = self.finish(False)
+        self.assertEqual(result["comparison_input_evidence_status"], "evidence_incomplete")
+        self.assertEqual(result["comparison_missing_inputs"], {"run2": ["summary_user_prompt"]})
 
     def test_changed_persisted_name_prompt(self):
         self.edit("active_server_settings_snapshot", text_llm_name_reconciliation_prompt="different synthetic name prompt")
@@ -103,7 +144,12 @@ class Comparison(unittest.TestCase):
             active = json.loads(path.read_text())
             del active["text_llm_name_reconciliation_prompt"]
             self.write(folder, "active_server_settings_snapshot", active)
-        self.assertFalse(self.finish(False)["comparison_receipts_complete"])
+        result = self.finish(False)
+        self.assertTrue(result["comparison_receipts_complete"])
+        self.assertEqual(result["comparison_input_evidence_status"], "evidence_incomplete")
+        self.assertEqual(result["comparison_missing_inputs"], {
+            run: ["text_llm_name_reconciliation_prompt"] for run in ("run1", "run2")
+        })
 
     def test_wrong_metadata_for_request(self):
         self.edit("run_metadata", job_id="job1")
