@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 
@@ -393,6 +394,50 @@ def get_listener_pids(api_url: str) -> list[int]:
     return pids_listening(endpoint) if endpoint else []
 
 
+def offline_listener_present(endpoint: tuple[int, tuple[str, ...]]) -> bool | None:
+    """Check presence, not unique PID attribution. None means an inconclusive snapshot."""
+    port, addresses = endpoint
+    # A port-filtered lsof exits nonzero for both no matches and errors.
+    # Read only numeric listener names from a successful listing, never persist them.
+    code, output, error = capture(["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpftn"], timeout=3)
+    if code != 0 or error.strip() or not output.endswith("\n"):
+        return None
+    targets = {ip_address(address) for address in addresses}
+    family = None
+    previous = None
+    for line in output.splitlines():
+        field, value = line[:1], line[1:]
+        if field == "p" and previous in {None, "n"} and value.isdecimal():
+            pass
+        elif field == "f" and previous in {"p", "n"} and value.isdecimal():
+            pass
+        elif field == "t" and previous == "f" and value in {"IPv4", "IPv6"}:
+            family = int(value[-1])
+        elif field == "n" and previous == "t":
+            # Even an unrelated port must belong to a well-formed socket.
+            address, _, number = value.rpartition(":")
+            if not number.isascii() or not number.isdecimal():
+                return None
+            try:
+                socket_port = int(number)
+                if not 0 < socket_port < 2**16:
+                    return None
+                if address.startswith("[") and address.endswith("]") and family == 6:
+                    address = address[1:-1]
+                bound = None if address == "*" else ip_address(address)
+            except ValueError:
+                return None
+            if bound is not None and bound.version != family:
+                return None
+            if socket_port == port and (bound is None or bound in targets or bound.is_unspecified
+                                       or getattr(bound, "ipv4_mapped", None) in targets):
+                return True
+        else:
+            return None
+        previous = field
+    return False if previous == "n" else None
+
+
 def listener_generation(api_url):
     pids = get_listener_pids(api_url)
     if len(pids) != 1:
@@ -684,7 +729,11 @@ def main() -> int:
         if not args.restore_from:
             parser.error("--restore-settings-offline requires --restore-from")
         try:
-            if local_listener_endpoint(args.api_url) is None or get_listener_pids(args.api_url):
+            endpoint = local_listener_endpoint(args.api_url)
+            present = offline_listener_present(endpoint) if endpoint is not None else None
+            if present is None:
+                raise RuntimeError("Не удалось подтвердить остановку локального VCE.")
+            if present:
                 raise RuntimeError("Для офлайн-восстановления нужен остановленный локальный VCE.")
             report = restore_settings_file(Path(args.settings).expanduser(), Path(args.restore_from).expanduser())
             if args.restore_report:
