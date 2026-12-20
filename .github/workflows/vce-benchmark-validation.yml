@@ -66,7 +66,8 @@ jobs:
                   return b'{"accepted": true}'
 
           def fake_urlopen(request, timeout=None):
-              captured["body"] = request.data
+              data = request.data
+              captured["body"] = data if isinstance(data, bytes) else b"".join(data)
               captured["headers"] = request.headers
               captured["timeout"] = timeout
               return FakeResponse()
@@ -83,6 +84,10 @@ jobs:
               )
 
           body = captured["body"]
+          assert int(captured["headers"]["Content-length"]) == len(body)
+          boundary = captured["headers"]["Content-type"].split("boundary=", 1)[1].encode("ascii")
+          assert body.startswith(b"--" + boundary + b"\r\n")
+          assert body.endswith(b"--" + boundary + b"--\r\n")
           assert b'name="video_file"; filename="benchmark_video.mp4"' in body
           assert b"Content-Type: video/mp4" in body
           assert b"known-video-bytes" in body
