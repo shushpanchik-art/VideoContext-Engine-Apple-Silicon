@@ -4,6 +4,8 @@
 
 > Это независимая пользовательская сборка, не официальный релиз upstream. Атрибуция и условия сторонних компонентов: [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), [LICENSE](LICENSE).
 
+> **Для пользователей Unified MEMO/VCE.** Автономная сборка из этого репозитория не обновляет Unified MEMO/VCE: в её комплекте нет кабинета MEMO, а описанный ниже установщик с внешней средой Python отказывается заменять приложение со встроенным runtime. Для обновления используйте поставку, предназначенную для Unified MEMO/VCE.
+
 ## Установка с внешней средой Python
 
 Нужен Mac с Apple Silicon и Homebrew. Откройте Terminal и выполните:
