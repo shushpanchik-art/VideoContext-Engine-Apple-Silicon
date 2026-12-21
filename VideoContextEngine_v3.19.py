@@ -299,7 +299,7 @@ import threading as _vce_threading
 _VCE_MLX_WHISPER_LOCK = _vce_threading.Lock()
 
 
-def _vce_mlx_whisper_model_id(model_name: str) -> str:
+def _vce_mlx_whisper_model_id(model_name: str, *, allow_custom_repo=False) -> str:
     """Map VCE's Whisper preset names to compatible MLX Whisper checkpoints."""
     name = str(model_name).strip()
     if not name:
@@ -321,6 +321,12 @@ def _vce_mlx_whisper_model_id(model_name: str) -> str:
     }
     if key in aliases:
         return aliases[key]
+    if allow_custom_repo:
+        repo = os.environ.get("VCE_MLX_WHISPER_REPO", "").strip()
+        if repo:
+            # Use the same path/preset resolver; do not reinterpret an explicit
+            # adapter override or retry this fallback for an unsupported value.
+            return _vce_mlx_whisper_model_id(repo)
     raise ValueError(
         f"Unsupported Whisper preset {name!r}. Use a known preset or a local/Hugging Face model path."
     )
@@ -333,7 +339,9 @@ class _VCEWhisperMLXCPU:
         # Process environment intentionally overrides the saved/API-selected MLX Whisper model.
         model_override = os.environ.get("VIDEOCONTEXT_MLX_WHISPER_MODEL", "").strip()
         self.model_name = model_override or model_name
-        self.model_path = _vce_mlx_whisper_model_id(self.model_name)
+        self.model_path = _vce_mlx_whisper_model_id(
+            self.model_name, allow_custom_repo=not model_override
+        )
         self.device = "cpu"
         print(
             f"[VCE Whisper] backend=mlx-whisper device=cpu stream=mx.cpu "
