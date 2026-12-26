@@ -1,0 +1,33 @@
+name: Standalone timeline payload source-only review
+on:
+  push:
+    branches: [ci/standalone-payload-125-791e3dc]
+permissions:
+  contents: read
+jobs:
+  payload:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        flags: ['-B', '-BO']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check exact candidate and source files only
+        env:
+          FLAGS: ${{ matrix.flags }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 791e3dc99d69665c81192bf3fea3f35c52616ce5
+          test "$(git rev-parse 'HEAD^1^{tree}')" = d2a417bf8aab57ff887d884fd5cfe74b6dcc0f1f
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/standalone-payload-review.yml
+          git checkout --detach HEAD^
+          echo '155573eb66211f6bdc4bc41e76759eaee30c08b165a8453e346333ead43bbb06  macos/build_embedded.py' | sha256sum -c -
+          echo '01ab4bbea970481a5a408a1f170b1847186e5075711dc82a08d678095eb0b14d  tests/test_embedded_timeline_payload.py' | sha256sum -c -
+          python3 --version
+          python3 "$FLAGS" tests/test_embedded_timeline_payload.py -v
+          echo 'Source-only AST fixture. No build, model, app, installer or signing.'
