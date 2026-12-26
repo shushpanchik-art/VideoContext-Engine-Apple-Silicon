@@ -69,6 +69,10 @@ import contextvars
 from typing import Optional, Dict, Any, List, Union, Literal
 from io import BytesIO
 from pathlib import Path
+from fractions import Fraction
+from vce_core.source_frame_clock import SourceFrameScan, SourceFrameTailMismatch, source_snapshot
+from vce_core.standalone_timeline import PresentationSource, clocked_audio, accept_audio_segments
+from vce_core.video_timeline_error import VideoTimelineError
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
@@ -1398,57 +1402,502 @@ def compute_hsv_histogram(frame_bgr: np.ndarray) -> np.ndarray:
     return hist.flatten()
 
 
-def detect_scenes(
-    video_path: str,
-    threshold: float,
-    min_duration: float,
-    max_duration: float,
-) -> List[Dict[str, float]]:
-    cap = cv2.VideoCapture(video_path)
+_VCE_FFPROBE_PTS_TOLERANCE_SECONDS = 2e-6
+
+def _vce_video_packet_end(executable, path, origin, decoded_pts=None, *, witness=False, allow_unknown_span=False, qualify_unknown_span=False):
+    """Read the final displayed packet's span, not DTS, FPS or audio duration."""
+    packets = subprocess.run([executable, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "packet=pts_time,duration_time,flags", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, timeout=_vce_bounded_timeout_seconds("ffprobe_timeout", 45, 5, 300))
     try:
-        if not cap.isOpened():
-            raise ValueError("Could not read the video.")
+        return _vce_video_packet_span(packets, origin, decoded_pts, witness=witness,
+                                      allow_unknown_span=allow_unknown_span)
+    except VideoTimelineError as original:
+        if not qualify_unknown_span or witness or original.reason != "packet_duration_unknown":
+            raise
+        # Qualify only the already acquired packet records, never start another probe.
+        try:
+            pts, end = _vce_video_packet_span(packets, origin, witness=True, allow_unknown_span=True)
+        except VideoTimelineError:
+            raise original from None
+        if end is not None:
+            raise original
+        return pts, None
 
-        reported_fps = cap.get(cv2.CAP_PROP_FPS)
-        valid_fps = bool(np.isfinite(reported_fps) and reported_fps > 0)
-        fps = reported_fps if valid_fps else 25.0
-        frame_interval = max(1, int(fps))
-        scenes = []
-        last_hist = None
-        start_sec = 0.0
-        frame_idx = 0
 
+def _vce_video_packet_span(packets, origin, decoded_pts=None, *, witness=False, allow_unknown_span=False):
+    if packets.returncode or (witness and packets.stderr):
+        raise VideoTimelineError("packet_probe_failed", "Cannot verify last video packet duration")
+    last_pts, last_span = None, None
+    duplicate_terminal = False
+    terminal_tick = predecessor_tick = None
+    if witness:
+        # ffprobe pts_time is decimal seconds with up to six fractional digits.
+        # Compare raw integer microseconds before converting/subtracting origin.
+        tick_pattern = re.compile(r"(-?)([0-9]{1,20})(?:\.([0-9]{1,6}))?")
+    for line in packets.stdout.splitlines():
+        fields = line.split(",")
+        if len(fields) >= 3 and "D" in fields[2]:
+            continue
+        if witness and (len(fields) < 3 or "C" in fields[2]):
+            raise VideoTimelineError("packet_pts_unknown", "Incomplete video packet evidence")
+        if len(fields) < 2:
+            continue
+        try:
+            pts = float(fields[0]) - origin
+        except ValueError:
+            pts = float("nan")
+        if witness and not np.isfinite(pts):
+            raise VideoTimelineError("packet_pts_unknown", "Incomplete video packet evidence")
+        if not np.isfinite(pts):
+            continue
+        if witness:
+            raw = tick_pattern.fullmatch(fields[0])
+            if raw is None:
+                raise VideoTimelineError("packet_pts_unknown", "Incomplete video packet evidence")
+            sign, seconds, fraction = raw.groups()
+            tick = int(seconds) * 1_000_000 + int((fraction or "").ljust(6, "0"))
+            if sign:
+                tick = -tick
+            if terminal_tick is None or tick > terminal_tick:
+                predecessor_tick, terminal_tick = terminal_tick, tick
+            elif predecessor_tick is None or tick > predecessor_tick:
+                predecessor_tick = tick
+        if last_pts is not None and pts < last_pts:
+            continue
+        try:
+            span = float(fields[1])
+        except ValueError:
+            span = None
+        if last_pts is not None and pts == last_pts:
+            if witness:
+                duplicate_terminal = True
+            if span != last_span:
+                # Reject only if the ambiguous packet remains the final one.
+                last_span = float("nan")
+                continue
+        else:
+            duplicate_terminal = False
+        last_pts, last_span = pts, span
+    tolerance = _VCE_FFPROBE_PTS_TOLERANCE_SECONDS
+    # Bound the two raw-to-normalized float rounding errors by half an ULP
+    # at each conversion/subtraction; if uncertainty could cross the existing
+    # matching tolerance, this pair cannot identify the terminal frame.
+    if witness and predecessor_tick is not None:
+        step = sum(abs(float(np.spacing(value))) for value in
+                   (terminal_tick / 1_000_000, predecessor_tick / 1_000_000,
+                    last_pts, predecessor_tick / 1_000_000 - origin)) / 2
+        separation = terminal_tick - predecessor_tick
+        duplicate_terminal |= (separation <= round(2 * tolerance * 1_000_000)
+                               or separation / 1_000_000 <= 2 * tolerance + step)
+    if duplicate_terminal:
+        raise VideoTimelineError("packet_pts_unknown", "Final video packet presentation timestamp is not uniquely distinguishable")
+    if last_pts is None or last_span is None or not np.isfinite(last_span) or last_span <= 0:
+        if witness and allow_unknown_span and last_pts is not None:
+            # A qualified terminal PTS can remain evidence without a known span.
+            return last_pts, None
+        raise VideoTimelineError("packet_duration_unknown", "Final video packet duration unavailable; refusing guessed scene end")
+    if decoded_pts is not None and abs(last_pts - decoded_pts) > _VCE_FFPROBE_PTS_TOLERANCE_SECONDS:
+        raise VideoTimelineError("packet_pts_mismatch", "Last decoded PTS does not match the last displayed video packet",
+                                 decoded_pts=decoded_pts, packet_pts=last_pts, packet_duration=last_span, origin=origin)
+    end = last_pts + last_span
+    return (last_pts, end) if witness else end
+
+
+def _vce_video_timeline(path, *, audio_only=False):
+    """Use the media container presentation clock for every stream selection."""
+    executable = _vce_which_binary("ffprobe")
+    if not executable:
+        raise ValueError("ffprobe required to verify video/audio timestamp alignment")
+    try:
+        snapshot = source_snapshot(path)
+    except OSError:
+        snapshot = None
+    probe = subprocess.run([executable, "-v", "error", "-show_entries",
+        "stream=index,codec_type,start_time,start_pts,duration,time_base:format=start_time,duration", "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=_vce_bounded_timeout_seconds("ffprobe_timeout", 45, 5, 300))
+    if probe.returncode:
+        raise VideoTimelineError("stream_probe_failed", "Cannot verify media timeline")
+    data = json.loads(probe.stdout)
+    streams = data.get("streams", [])
+    presentation = PresentationSource.from_metadata(data,audio_only=audio_only)
+    video = next((x for x in streams if x.get("codec_type") == "video"), None)
+    if audio_only or video is None:
+        return {"presentation_source": presentation, "source_snapshot": snapshot, "video_unavailable": True}
+    format_start = data.get("format", {}).get("start_time")
+    origin = format_start
+    start = video.get("start_time")
+    if origin in (None, "N/A") or start in (None, "N/A"):
+        raise VideoTimelineError("unknown_start", "Media start timestamps unavailable; refusing assumed AV alignment")
+    origin = float(origin)
+    offset = float(start) - origin
+    if not np.isfinite(offset):
+        raise ValueError("Nonfinite media timeline offset")
+    duration = video.get("duration")
+    terminal_packet = None
+    single_video = sum(s.get("codec_type") == "video" for s in streams) == 1
+    if duration not in (None, "N/A"):
+        end = offset + float(duration)
+    else:
+        # Matroska commonly lacks stream.duration; container duration may
+        # include a longer audio tail and cannot establish a video boundary.
+        if single_video:
+            try:
+                pts, end = _vce_video_packet_end(executable, path, origin, witness=True, allow_unknown_span=True)
+            except VideoTimelineError as exc:
+                if exc.reason != "packet_duration_unknown":
+                    raise
+                pts, end = None, None
+            try:
+                same_source = snapshot is not None and source_snapshot(path) == snapshot
+            except OSError:
+                same_source = False
+            if not same_source:
+                raise VideoTimelineError("packet_source_changed", "Video changed during packet verification")
+            if pts is not None:
+                terminal_packet = (snapshot, pts, end)
+        else:
+            end = _vce_video_packet_end(executable, path, origin)
+    if end is not None and (not np.isfinite(end) or end <= offset):
+        raise ValueError("Invalid video stream duration")
+    time_base = video.get("time_base")
+    return {"presentation_source": presentation, "offset": offset, "end": end, "origin": origin, "ffprobe": executable, "format_start": format_start,
+             "format_duration": data.get("format", {}).get("duration"),
+            "single_video": single_video,
+            "single_source_start_pts": video.get("start_pts") if single_video else None,
+            "first_video_start_pts": video.get("start_pts"),
+            "terminal_packet": terminal_packet, "source_snapshot": snapshot,
+            "time_base": time_base if isinstance(time_base, str) and re.fullmatch(r"\d+/\d+", time_base) else None}
+
+
+class TimestampVideoReader:
+    """Bounded sequential PTS reader. Never seek into an undecodable open GOP.
+
+    OpenCV POS_MSEC may use a nonzero decoder origin. Pair relative decoded PTS
+    with the original first display point before claiming presentation times. Preserve real gaps;
+    return the displayed (preceding) frame with its actual timestamp, not a
+    fabricated frame at the requested time. Only two decoded frames are held.
+    """
+    def __init__(self, path, exact_index=None, *, source_presentation=None, decoder_anchor=None, presentation_witness=None, calibrating=False):
+        self.path = str(path)
+        self.exact_index = exact_index if exact_index and exact_index.same_file(path) else None
+        self.ordinal = self.previous_ordinal = -1
+        if source_presentation is None:
+            self.source_path, timeline = self.path, _vce_video_timeline(path)
+        else:
+            self.source_path, timeline = source_presentation
+            if timeline.get("source_snapshot") != source_snapshot(self.source_path):
+                raise VideoTimelineError("packet_source_changed", "Original media changed during preparation")
+        try:
+            self.prepared_stat = source_snapshot(self.path)
+        except OSError:
+            self.prepared_stat = None
+        self.presentation_index = None
+        self.presentation_stat = None
+        self.source_first_relative = 0.0
+        if presentation_witness is not None:
+            self.presentation_index, self.presentation_stat = presentation_witness
+            if (not self.presentation_index.ready or not self.presentation_index.ticks
+                    or not self.presentation_index.same_file(self.source_path)
+                    or self.prepared_stat != self.presentation_stat):
+                raise VideoTimelineError("packet_source_changed", "Paired presentation source changed")
+            self.source_first_relative = (self.presentation_index.ticks[0] - self.presentation_index.start) * self.presentation_index.scale
+        self.offset = timeline["offset"]
+        self.end_time = timeline["end"]
+        self.timeline = timeline
+        self.cap = cv2.VideoCapture(self.path)
+        self.previous = None
+        self.lookahead = None
+        self.last_pts = None
+        self.last_interval = None
+        self.decoder_first_pts = None
+        self.decoder_anchor = decoder_anchor
+        self.calibrating = calibrating
+        self.eof = False
+
+    def isOpened(self):
+        return self.cap.isOpened()
+
+    def release(self):
+        self.cap.release()
+        self.previous = self.lookahead = None
+
+    def _next(self, pixels_from=None):
+        if pixels_from is None:
+            ok, frame = self.cap.read()
+        else:
+            # FFmpeg grab advances and decodes PTS; retrieve converts to BGR.
+            # Scene detection only consumes pixels on its actual sample boundary.
+            ok, frame = self.cap.grab(), None
+        if not ok:
+            self.eof = True
+            return None
+        raw_pts = float(self.cap.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0
+        if self.decoder_first_pts is None:
+            if self.decoder_anchor is not None and raw_pts != self.decoder_anchor:
+                raise VideoTimelineError("decoder_origin_changed", "Decoded source clock differs between readers")
+            if not self.calibrating and raw_pts != 0.0 and (self.decoder_anchor is None or self.presentation_index is None):
+                raise VideoTimelineError("decoder_origin_unverified", "Nonzero decoder origin lacks original presentation pairing")
+            self.decoder_first_pts = raw_pts
+        pts = raw_pts - self.decoder_first_pts + self.source_first_relative + self.offset
+        if not np.isfinite(pts) or (self.last_pts is not None and pts <= self.last_pts):
+            raise VideoTimelineError(
+                "non_monotonic_pts", "Video PTS missing/non-monotonic; refusing fabricated frame timestamps",
+                previous_pts=self.last_pts, decoded_pts=pts if np.isfinite(pts) else None,
+                offset=self.offset, origin=self.timeline["origin"], time_base=self.timeline.get("time_base"),
+            )
+        if pixels_from is not None and pts + 1e-7 >= pixels_from:
+            ok, frame = self.cap.retrieve()
+            if not ok:
+                raise ValueError("Could not retrieve decoded scene sample")
+        if self.last_pts is not None:
+            self.last_interval = pts - self.last_pts
+        self.last_pts = pts
+        self.ordinal += 1
+        return pts, frame
+
+    def _calculated_final_end(self, last_decoded_pts):
+        # A presentation estimate only, not a witness requiring another frame.
+        fps = float(self.cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if np.isfinite(fps) and fps > 0:
+            interval = 1.0 / fps
+        else:
+            interval = self.last_interval
+        if interval is not None and np.isfinite(interval) and interval > 0:
+            end = last_decoded_pts + interval
+            if np.isfinite(end) and end > last_decoded_pts:
+                return end
+        raise VideoTimelineError("packet_duration_unknown", "No reasonable calculated video duration is available")
+
+    def final_end(self, last_decoded_pts):
+        # This result exists only when timeline construction already completed the
+        # video-only metadata pass, with one unambiguous source video stream.
+        if terminal := self.timeline.get("terminal_packet"):
+            snapshot, pts, end = terminal
+            try:
+                same_source = source_snapshot(self.source_path) == snapshot
+            except OSError:
+                same_source = False
+            if not same_source:
+                raise VideoTimelineError("packet_source_changed", "Video changed since packet verification")
+            if abs(pts - last_decoded_pts) > _VCE_FFPROBE_PTS_TOLERANCE_SECONDS:
+                raise VideoTimelineError("packet_pts_mismatch",
+                                         "Last decoded PTS does not match the last displayed video packet",
+                                         decoded_pts=last_decoded_pts, packet_pts=pts,
+                                         origin=self.timeline["origin"], time_base=self.timeline.get("time_base"))
+            return end if end is not None else self._calculated_final_end(last_decoded_pts)
+        if self.end_time is None:
+            return self._calculated_final_end(last_decoded_pts)
+        if self.end_time > last_decoded_pts + _VCE_FFPROBE_PTS_TOLERANCE_SECONDS:
+            return self.end_time
+        # Stream-copy edits can put a valid displayed frame at the declared
+        # stream end. Reconcile with that exact frame's packet, not nominal FPS.
+        try:
+            end = _vce_video_packet_end(
+                self.timeline["ffprobe"], self.source_path, self.timeline["origin"], last_decoded_pts,
+                qualify_unknown_span=self.timeline.get("single_video") is True)
+            if isinstance(end, tuple):
+                pts, _ = end
+                snapshot = self.timeline.get("source_snapshot")
+                try:
+                    same_source = snapshot is not None and source_snapshot(self.source_path) == snapshot
+                except OSError:
+                    same_source = False
+                if not same_source:
+                    raise VideoTimelineError("packet_duration_unknown",
+                        "Final video packet duration unavailable; refusing guessed scene end")
+                if abs(pts - last_decoded_pts) > _VCE_FFPROBE_PTS_TOLERANCE_SECONDS:
+                    raise VideoTimelineError("packet_pts_mismatch",
+                        "Last decoded PTS does not match the last displayed video packet",
+                        decoded_pts=last_decoded_pts, packet_pts=pts, origin=self.timeline["origin"])
+                return self._calculated_final_end(last_decoded_pts)
+        except VideoTimelineError as exc:
+            exc.measurements.update(offset=self.offset, stream_end=self.end_time,
+                                    time_base=self.timeline.get("time_base"))
+            raise
+        if not np.isfinite(end) or end <= last_decoded_pts:
+            raise VideoTimelineError(
+                "end_before_decoded_pts", "Video end precedes last decoded PTS",
+                offset=self.offset, origin=self.timeline["origin"], time_base=self.timeline.get("time_base"),
+                stream_end=self.end_time, decoded_pts=last_decoded_pts,
+                packet_end=end if np.isfinite(end) else None,
+            )
+        return end
+
+    def read_at(self, target):
+        if self.presentation_index is not None and (
+                not self.presentation_index.same_file(self.source_path)
+                or source_snapshot(self.path) != self.presentation_stat):
+            raise VideoTimelineError("packet_source_changed", "Paired presentation source changed")
+        target = float(target)
+        if target < 0 or not np.isfinite(target):
+            raise ValueError("Invalid frame target")
+        if self.previous is not None and target < self.previous[0]:
+            self.release()
+            self.cap = cv2.VideoCapture(self.path)
+            self.previous = self.lookahead = self.last_pts = None
+            self.last_interval = None
+            self.decoder_first_pts = None
+            self.ordinal = self.previous_ordinal = -1
+            self.eof = False
         while True:
-            ret, frame = cap.read()
-            if not ret:
+            if self.lookahead is None and not self.eof:
+                self.lookahead = self._next()
+            if self.lookahead is None:
+                ix = self.presentation_index or self.exact_index
+                previous = self.previous
+                upcoming = self.ordinal + 1
+                # A verified earlier decode can prove this sampling reader
+                # missed a frame already due. A true gap still uses the prior
+                # displayed frame. Never initiate another scan from here.
+                if (ix is not None and previous is not None and self.previous_ordinal == self.ordinal
+                        and 0 < upcoming < len(ix.ticks) and ix.ticks[upcoming] > ix.ticks[upcoming - 1]
+                        and self.presentation_frame(previous)):
+                    tick = ix.ticks[upcoming]
+                    relative = (tick - ix.start) * ix.scale
+                    due = self.offset + relative
+                    if previous[0] < due <= target and ix.matches(upcoming, tick, relative):
+                        raise VideoTimelineError(
+                            "decoded_tail_incomplete", "Video decoder stopped before a confirmed later source frame",
+                            decoded_pts=previous[0], source_tick=tick, origin=self.timeline["origin"],
+                            time_base=self.timeline.get("time_base"),
+                        )
+                return previous
+            if self.lookahead[0] > target + 1e-7:
+                return self.previous
+            self.previous, self.lookahead = self.lookahead, None
+            self.previous_ordinal = self.ordinal
+
+    def presentation_frame(self, item):
+        if self.decoder_anchor is None and self.decoder_first_pts != 0.0:
+            return {}
+        if self.presentation_index is None:
+            return self.source_frame(item)
+        if (item is not self.previous or self.cap.getBackendName() != "FFMPEG"
+                or source_snapshot(self.path) != self.presentation_stat):
+            return {}
+        return self.presentation_index.identity(self.source_path, self.previous_ordinal, item[0] - self.offset) or {}
+
+    def source_frame(self, item):
+        if self.decoder_anchor is None and self.decoder_first_pts != 0.0:
+            return {}
+        if not self.exact_index or not self.cap.isOpened() or self.cap.getBackendName()!="FFMPEG" or item is not self.previous:
+            return {}
+        return self.exact_index.identity(self.path, self.previous_ordinal, item[0]-self.offset) or {}
+
+
+
+def detect_scenes(video_path: str, threshold: float, min_duration: float,
+                  max_duration: float, histogram_max_side=None, on_frame=None, source_index_out=None,
+                  source_presentation=None, decoder_anchor_out=None, presentation_witness_out=None) -> List[Dict[str, float]]:
+    reader = TimestampVideoReader(video_path, source_presentation=source_presentation, calibrating=True)
+    if not reader.isOpened():
+        raise ValueError("Could not read the video.")
+    scan = None
+    converted = source_presentation is not None and Path(reader.source_path).resolve() != Path(video_path).resolve()
+    pair_required = converted
+    # The declared stream start is not necessarily its first displayed frame.
+    # Read the first actual original AVFrame before calibrating any decoder.
+    # An ordinary zero-relative source can close this first-frame witness early;
+    # converted/nonzero anchors or requested exact evidence reuse the full scan.
+    pair_timeline = dict(reader.timeline, single_source_start_pts=reader.timeline.get(
+        "first_video_start_pts", reader.timeline.get("single_source_start_pts")))
+    try:
+        scan = SourceFrameScan(reader.source_path, pair_timeline, _vce_bounded_timeout_seconds("ffprobe_timeout", 45, 5, 300))
+        tick = scan.first_tick()
+        reader.source_first_relative = (tick - scan.index.start) * scan.index.scale
+        if not np.isfinite(reader.source_first_relative) or reader.source_first_relative + reader.offset < 0:
+            raise ValueError("First actual video frame outside verified presentation clock")
+    except (ValueError, TypeError, OSError, ArithmeticError, TimeoutError) as exc:
+        if scan is not None:
+            scan.close()
+        reader.release()
+        raise VideoTimelineError("prepared_timeline_unverified", "Cannot establish first actual original video frame") from exc
+    scenes, last_hist = [], None
+    start_sec, next_sample, last_pts = 0.0, 0.0, None
+    first_pts = None
+    try:
+        while True:
+            if on_frame is not None:
+                on_frame()
+            item = reader._next(next_sample) if source_index_out is not None and reader.cap.getBackendName() == "FFMPEG" else reader._next()
+            if item is None:
                 break
-
-            if frame_idx % frame_interval == 0:
-                curr_sec = frame_idx / fps
-                hist = compute_hsv_histogram(frame)
-                is_visual_change = False
-
-                if last_hist is not None:
-                    score = cv2.compareHist(last_hist, hist, cv2.HISTCMP_CORREL)
-                    is_visual_change = (1.0 - score) > threshold
-
-                duration_ok = (curr_sec - start_sec) >= min_duration
-                force_cut = (curr_sec - start_sec) >= max_duration
-
-                if (is_visual_change and duration_ok) or force_cut:
-                    scenes.append({"start": start_sec, "end": curr_sec})
-                    start_sec = curr_sec
-
-                last_hist = hist
-
-            frame_idx += 1
-
-        end_sec = frame_idx / fps
-        if end_sec > start_sec:
-            scenes.append({"start": start_sec, "end": end_sec})
-        return scenes
+            curr_sec, frame = item
+            if first_pts is None:
+                first_pts = curr_sec
+                # Nonzero original/decoder anchors require complete pairing;
+                # a zero-relative untransformed source need not decode twice.
+                pair_required = converted or reader.decoder_first_pts != 0.0 or reader.source_first_relative != 0.0
+                exact_requested = (source_index_out is not None and reader.timeline.get("single_video") is True
+                                   and reader.cap.getBackendName() == "FFMPEG")
+                if pair_required and reader.cap.getBackendName() != "FFMPEG":
+                    raise VideoTimelineError("prepared_timeline_unverified", "Cannot pair decoder with original frame timestamps")
+                if not pair_required and not exact_requested:
+                    scan.close()
+                    scan = None
+            last_pts = curr_sec
+            if scan:
+                try:
+                    scan.consume(curr_sec - reader.offset)
+                except (ValueError, OSError, ArithmeticError, TimeoutError) as exc:
+                    if pair_required:
+                        raise VideoTimelineError("prepared_timeline_mismatch", "Decoded frame timestamp differs from original") from exc
+                    scan.close()
+                    scan = None
+            if curr_sec + 1e-7 < next_sample:
+                continue
+            next_sample = curr_sec + 1.0
+            if histogram_max_side is not None and max(frame.shape[:2]) > histogram_max_side:
+                frame = resize_keep_aspect(frame, histogram_max_side)
+            hist = compute_hsv_histogram(frame)
+            change = last_hist is not None and (1.0 - cv2.compareHist(last_hist, hist, cv2.HISTCMP_CORREL)) > threshold
+            if ((change and curr_sec - start_sec >= min_duration)
+                    or curr_sec - start_sec >= max_duration):
+                scenes.append({"start": start_sec, "end": curr_sec})
+                start_sec = curr_sec
+            last_hist = hist
+        if pair_required and last_pts is None:
+            raise VideoTimelineError("prepared_timeline_unverified", "No displayed frame can be paired with original")
+        if last_pts is not None:
+            # Use exact end where known; otherwise a calculated presentation envelope.
+            final_end = reader.final_end(last_pts)
+            if final_end > start_sec:
+                scenes.append({"start": start_sec, "end": final_end})
+        if scan:
+            try:
+                index = scan.finish(paired_source=reader.timeline.get("source_snapshot"))
+                if (source_index_out is not None and not converted
+                        and reader.timeline.get("single_video") is True and reader.cap.getBackendName() == "FFMPEG"):
+                    source_index_out.append(index)
+                prepared_same = reader.prepared_stat is not None and source_snapshot(reader.path) == reader.prepared_stat
+                if pair_required and not prepared_same:
+                    raise VideoTimelineError("packet_source_changed", "Prepared video changed during frame pairing")
+                if presentation_witness_out is not None and prepared_same:
+                    presentation_witness_out.append((index, reader.prepared_stat))
+                # Same presentation clock, not a second timeline. The first
+                # displayed frame may follow the beginning of the speech scene.
+                if (scenes and first_pts is not None and first_pts > scenes[0]["start"]
+                        and index.identity(reader.source_path, 0, first_pts - reader.offset) is not None):
+                    scenes[0]["first_display_pts"] = first_pts
+            except SourceFrameTailMismatch as exc:
+                raise VideoTimelineError(
+                    "decoded_tail_incomplete", "Video decoder stopped before a confirmed later source frame",
+                    decoded_pts=last_pts, source_tick=exc.source_tick,
+                    origin=reader.timeline["origin"], time_base=reader.timeline.get("time_base"),
+                ) from exc
+            except (ValueError, OSError, ArithmeticError, TimeoutError) as exc:
+                if pair_required:
+                    raise VideoTimelineError("prepared_timeline_mismatch", "Decoded frame sequence differs from original") from exc
     finally:
-        cap.release()
+        if scan:
+            scan.close()
+        reader.release()
+    if decoder_anchor_out is not None:
+        decoder_anchor_out.append(reader.decoder_first_pts)
+    return scenes
+
+
 
 
 def _vce_auto_download_dimension(
@@ -1574,17 +2023,49 @@ def sample_keyframes_for_scene(
         times = [start + (k / (n + 1)) * duration for k in range(1, n + 1)]
 
     frames = []
-    for t in times:
-        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
-        ret, frame = cap.read()
-        if not ret:
-            continue
-        original_pil_img = Image.fromarray(cv2.cvtColor(frame.copy(), cv2.COLOR_BGR2RGB))
-        frame = resize_keep_aspect(frame, base_res)
-        pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        frames.append({"time": round(t, 2), "source_time": t, "image": pil_img, "original_image": original_pil_img})
+    if scene.get("audio_only"):
+        return frames
+    for slot, t in enumerate(times):
+        item = cap.read_at(t)
+        if item is None and slot == 0 and "first_display_pts" in scene:
+            first = scene["first_display_pts"]
+            index = cap.presentation_index or cap.exact_index
+            index_path = cap.source_path if cap.presentation_index is not None else cap.path
+            # Only a positive first-display witness from the paired source
+            # scan can distinguish a leading non-image interval from failure.
+            if (index is not None and (cap.presentation_index is not None or cap.timeline.get("single_video") is True)
+                    and (cap.decoder_anchor is not None or cap.decoder_first_pts == 0.0)
+                    and cap.cap.getBackendName() == "FFMPEG"
+                    and cap.previous is None and cap.ordinal == 0
+                    and cap.lookahead is not None and t < first == cap.lookahead[0]
+                    and index.identity(index_path, 0, first - cap.offset) is not None):
+                if first >= end:
+                    # An audio-only scene precedes every actual video frame.
+                    return []
+                missing = next((i for i, target in enumerate(times) if target >= first), len(times))
+                upper = times[missing] if missing < len(times) else end
+                # Correct only nonexistent candidates before selection; keep
+                # every nominal target that was already in the display range.
+                times[:missing] = [first + (i + 1) / (missing + 1) * (upper - first)
+                                   for i in range(missing)]
+                t = times[0]
+                item = cap.read_at(t)
+        if item is None:
+            raise ValueError("No decoded frame at requested scene time")
+        actual_time, frame = item
+        exact = cap.source_frame(item) if hasattr(cap, "source_frame") else {}
+        original_pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        if max(frame.shape[:2]) == base_res:
+            pil_img = original_pil_img.copy()
+        else:
+            frame = resize_keep_aspect(frame, base_res)
+            pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        frames.append({"time": round(actual_time, 6), "requested_time": round(t, 6),
+                       **exact, "frame_pts": actual_time, "frame_target": t, "image": pil_img, "original_image": original_pil_img})
 
     return frames
+
+
 
 
 # VCE_RECOGNITION_LANGUAGES_V1
@@ -1825,7 +2306,8 @@ def _vce_asr_alignment(segment):
     whole = str(segment.get("text") or "").strip()
     if not whole:
         whole = _join_timed_text([(i, word, True) for i, word in enumerate(all_tokens)])
-    return _vce_asr_interval(segment), timed, missing, not raw_words or len(timed) != len(raw_words), whole
+    uncertain = segment.get("timing_uncertain") is True
+    return (None if uncertain else _vce_asr_interval(segment)), timed, missing, uncertain or not raw_words or len(timed) != len(raw_words), whole
 
 
 def _vce_asr_whole_in_scene(bounds, timed, start, end):
@@ -1851,14 +2333,17 @@ def _vce_asr_unassigned_timing(scenes, whisper_segments):
             continue
         # With some valid timings, report only known missing tokens here. The full
         # original is already available by index in ASR accepted_segments.
-        untimed_text = (_join_timed_text([(i, word, True) for i, word in enumerate(missing)])
-                        if timed else whole)
+        uncertain=segment.get("timing_uncertain") is True
+        untimed_text = (whole if uncertain else
+                        (_join_timed_text([(i, word, True) for i, word in enumerate(missing)])
+                         if timed else whole))
+        diagnostic_bounds=_vce_asr_interval(segment) if uncertain else bounds
         unassigned.append({
             "accepted_segment_index": index,
-            "segment_bounds": list(bounds) if bounds is not None else None,
+            "segment_bounds": list(diagnostic_bounds) if diagnostic_bounds is not None else None,
             "untimed_text": untimed_text,
             "affected_scene_indices": [i for i, (start, end) in enumerate(scene_ranges)
-                                       if _vce_asr_overlaps_scene(bounds, timed, start, end)],
+                                       if _vce_asr_overlaps_scene(diagnostic_bounds, timed, start, end)],
         })
     return unassigned
 
@@ -1939,8 +2424,9 @@ def _vce_defer_prefetch_cleanup(worker, url_directory, owned_source):
         try:
             if url_directory is not None:
                 url_directory.cleanup()
-            if owned_source:
-                Path(owned_source).unlink(missing_ok=True)
+            for source in (owned_source if isinstance(owned_source, tuple) else (owned_source,)):
+                if source:
+                    Path(source).unlink(missing_ok=True)
         except OSError as exc:
             print(f"[VCE prefetch cleanup] Deferred removal failed: {exc!r}", flush=True)
 
@@ -1954,6 +2440,7 @@ def _vce_start_bounded_keyframe_prefetch(
     max_frames: int,
     queue_size: int = 1,
     max_frames_by_scene=None,
+    source_presentation=None, decoder_anchor=None, presentation_witness=None, exact_index=None,
 ):
     """Prepare upcoming scene keyframes in a bounded queue on a single CPU worker."""
     import queue
@@ -1975,7 +2462,7 @@ def _vce_start_bounded_keyframe_prefetch(
     def producer():
         capture = None
         try:
-            capture = cv2.VideoCapture(video_path)
+            capture = TimestampVideoReader(video_path, exact_index, source_presentation=source_presentation, decoder_anchor=decoder_anchor, presentation_witness=presentation_witness)
             for scene_index, scene in enumerate(scenes):
                 if stop_event.is_set():
                     break
@@ -2039,7 +2526,11 @@ def compute_audio_features_for_scene(
     for segment in whisper_segments or []:
         bounds, timed, _missing, incomplete, whole = _vce_asr_alignment(segment)
         whole_in_scene = incomplete and whole and _vce_asr_whole_in_scene(bounds, timed, start, end)
-        if whole_in_scene:
+        source_partial = bool(segment.get("_vce_source_partial"))
+        diagnostic_bounds=_vce_asr_interval(segment) if segment.get("timing_uncertain") else bounds
+        if source_partial and _vce_asr_overlaps_scene(diagnostic_bounds, timed, start, end):
+            partial = True
+        if whole_in_scene and not source_partial:
             estimated.append(bounds)
             word_count += len(whole.split())
         elif incomplete and whole and _vce_asr_overlaps_scene(bounds, timed, start, end):
@@ -2047,7 +2538,13 @@ def compute_audio_features_for_scene(
 
         for left, right, text in timed:
             if end > start and _inside_scene((left + right) / 2.0, start, end):
-                observed.append((max(start, left), min(end, right)))
+                clipped = (max(start, left), min(end, right))
+                if source_partial:
+                    observed.extend((max(clipped[0], a), min(clipped[1], b))
+                                    for a,b in segment.get("_vce_source_support", ())
+                                    if max(clipped[0],a)<min(clipped[1],b))
+                else:
+                    observed.append(clipped)
                 if not whole_in_scene and re.search(r"\w", text, flags=re.UNICODE):
                     word_count += 1
 
@@ -3863,56 +4360,11 @@ def _vce_cached_apple_vision_ocr(image, recognition_languages=None):
     return result
 
 
-def _vce_detect_scenes_fast(video_path, threshold, min_duration, max_duration):
-    """Experimental scene scan: seek to one frame per second and histogram a small frame."""
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise ValueError("Could not read the video.")
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
-    frame_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
-    duration = frame_count / fps if fps > 0 and frame_count > 0 else 0.0
-    if not np.isfinite(duration) or duration <= 0:
-        cap.release()
-        return detect_scenes(video_path, threshold, min_duration, max_duration)
+def _vce_detect_scenes_fast(video_path, threshold, min_duration, max_duration, **timeline):
+    """Same verified presentation decoder, smaller visual histogram only."""
+    return detect_scenes(video_path, threshold, min_duration, max_duration,
+                         histogram_max_side=480, **timeline)
 
-    scenes = []
-    last_hist = None
-    start_sec = 0.0
-    sample_sec = 0.0
-    sample_interval = 1.0
-    try:
-        while sample_sec < duration:
-            cap.set(cv2.CAP_PROP_POS_MSEC, sample_sec * 1000.0)
-            ret, frame = cap.read()
-            if not ret:
-                break
-            height, width = frame.shape[:2]
-            longest = max(height, width)
-            if longest > 480:
-                scale = 480.0 / float(longest)
-                frame = cv2.resize(
-                    frame,
-                    (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
-                    interpolation=cv2.INTER_AREA,
-                )
-            hist = compute_hsv_histogram(frame)
-            is_visual_change = False
-            if last_hist is not None:
-                score = cv2.compareHist(last_hist, hist, cv2.HISTCMP_CORREL)
-                is_visual_change = (1.0 - score) > threshold
-            duration_ok = (sample_sec - start_sec) >= min_duration
-            force_cut = (sample_sec - start_sec) >= max_duration
-            if (is_visual_change and duration_ok) or force_cut:
-                scenes.append({"start": start_sec, "end": sample_sec})
-                start_sec = sample_sec
-            last_hist = hist
-            sample_sec += sample_interval
-    finally:
-        cap.release()
-
-    if duration > start_sec:
-        scenes.append({"start": start_sec, "end": duration})
-    return scenes
 @app.post("/api/v1/server/shutdown", include_in_schema=False)
 async def _vce_shutdown_server(request: Request):
     # This control is intended only for the local desktop UI, not remote callers.
@@ -4720,18 +5172,15 @@ async def analyze_video(
 
         original_input_path = str(Path(temp_path).expanduser().resolve())
         temp_path = original_input_path
+        original_owned = owns_temp_path
+        original_stat = source_snapshot(original_input_path)
         prepared_path, _vce_audio_only_fallback, _vce_media_recovery_note = await asyncio.to_thread(
             _vce_ensure_opencv_compatible_with_recovery,
             original_input_path,
             allow_audio_only_fallback=not skip_audio,
         )
         if Path(prepared_path).expanduser().resolve() != Path(original_input_path).resolve():
-            if owns_temp_path and os.path.exists(original_input_path):
-                try:
-                    os.remove(original_input_path)
-                except OSError:
-                    # Recovery can continue from the new copy even if the old temp file is locked.
-                    pass
+            # Original stays available for paired source presentation readers.
             temp_path = prepared_path
             owns_temp_path = True
         else:
@@ -4748,7 +5197,8 @@ async def analyze_video(
         video_duration, _vce_recovered_video_path, _vce_recovery_note = _vce_validate_video_with_remux(temp_path)
         if _vce_recovered_video_path:
             _vce_original_temp_path = temp_path
-            if locals().get("owns_temp_path", False) and os.path.exists(_vce_original_temp_path):
+            if (_vce_original_temp_path != original_input_path
+                    and locals().get("owns_temp_path", False) and os.path.exists(_vce_original_temp_path)):
                 try:
                     os.remove(_vce_original_temp_path)
                 except OSError:
@@ -4757,7 +5207,40 @@ async def analyze_video(
             temp_path = _vce_recovered_video_path
             owns_temp_path = True
             print("⚠️ [MP4 recovery] " + str(_vce_recovery_note or "Используется восстановленная временная копия."))
-        set_job_progress(job_id, "validated", 3, "Файл проверен; определяем сцены", stage_index=1, stage_count=6, duration_seconds=round(video_duration, 2))
+        set_job_progress(job_id, "validated", 3, "Файл проверен; определяем сцены", stage_index=1, stage_count=6)
+        original_timeline = await asyncio.to_thread(
+            _vce_video_timeline, original_input_path, audio_only=_vce_audio_only_fallback)
+        if original_timeline.get("source_snapshot") != original_stat:
+            raise VideoTimelineError("packet_source_changed", "Original media changed during preparation")
+        presentation = original_timeline["presentation_source"]
+        source_presentation = (original_input_path, original_timeline)
+        audio_holder = None
+        audio_prepare_task = None
+        audio_context = None
+        audio_wav = None
+        observed_audio = None
+        audio_samples = 0
+        audio_packet_end = None
+        audio_timeline = {}
+        def _vce_timeline_cancel():
+            if cancel_event.is_set():
+                raise HTTPException(status_code=409, detail="Распознавание остановлено пользователем")
+        # Existing ordinal zero default; optional selected track is not yet
+        # exposed by standalone UI. One ordinary model call on owned WAV.
+        if not presentation.audio_ticks and not skip_audio:
+            # Same established no-audio behavior, now positively observed.
+            skip_audio = True
+            audio_track_available = False
+            audio_auto_skipped = True
+        if not skip_audio:
+            audio_context = clocked_audio(_vce_which_binary("ffmpeg"), original_input_path,
+                                          presentation, ordinal=0, check_cancelled=_vce_timeline_cancel,
+                                          expected_snapshot=original_stat,ffprobe=_vce_which_binary("ffprobe"),
+                                          metadata_timeout=_vce_bounded_timeout_seconds("ffprobe_timeout",45,5,300))
+            audio_prepare_task = asyncio.create_task(asyncio.to_thread(audio_context.__enter__))
+            audio_wav, observed_audio, audio_samples, audio_packet_end = await asyncio.shield(audio_prepare_task)
+            audio_holder = audio_context
+
         start_process = time.time()
         final_segments: List[Dict[str, Any]] = []
         global_summary_text = ""
@@ -4766,22 +5249,33 @@ async def analyze_video(
         print("1️⃣ Detecting scenes...")
         scene_detection_started = time.perf_counter()
         apple_ocr_seconds = 0.0
-        if enable_fast_scene_detection:
-            scenes_raw = await asyncio.to_thread(
-                _vce_detect_scenes_fast,
-                temp_path,
-                threshold=scene_threshold,
-                min_duration=min_scene_duration,
-                max_duration=max_scene_duration,
-            )
+        anchors, witnesses, indices = [], [], []
+        decoder_anchor = presentation_witness = exact_index = None
+        audio_end = float(audio_packet_end if audio_packet_end is not None else Fraction(audio_samples,16000)) if observed_audio is not None else 0.0
+        if _vce_audio_only_fallback or original_timeline.get("video_unavailable"):
+            # Never label synthetic fallback pixels as an original scene.
+            scenes_raw = []
         else:
             scenes_raw = await asyncio.to_thread(
-                detect_scenes,
-                temp_path,
-                threshold=scene_threshold,
-                min_duration=min_scene_duration,
-                max_duration=max_scene_duration,
+                _vce_detect_scenes_fast if enable_fast_scene_detection else detect_scenes,
+                temp_path, threshold=scene_threshold, min_duration=min_scene_duration,
+                max_duration=max_scene_duration, source_presentation=source_presentation,
+                decoder_anchor_out=anchors, presentation_witness_out=witnesses,
+                source_index_out=indices, on_frame=_vce_timeline_cancel,
             )
+            decoder_anchor = anchors[0] if anchors else None
+            presentation_witness = witnesses[0] if witnesses else None
+            exact_index = indices[0] if indices else None
+        visual_end = scenes_raw[-1]["end"] if scenes_raw else 0.0
+        if visual_end < audio_end:
+            if not np.isfinite(max_scene_duration) or max_scene_duration<=0:
+                raise ValueError("Invalid existing scene grouping duration")
+            start = visual_end
+            while start < audio_end:
+                stop = min(audio_end, start + max_scene_duration)
+                scenes_raw.append({"start":start,"end":stop,"audio_only":True})
+                start = stop
+        video_duration = max(visual_end,audio_end)
         scene_detection_seconds = time.perf_counter() - scene_detection_started
         set_job_progress(job_id, "scenes_detected", 9, f"Найдено сцен: {len(scenes_raw)}", stage_index=1, stage_count=6, scene_total=len(scenes_raw))
         if cancel_event.is_set():
@@ -4796,8 +5290,8 @@ async def analyze_video(
                 final_segments.append(
                     {
                         "scene_id": idx + 1,
-                        "start": round(scene["start"], 2),
-                        "end": round(scene["end"], 2),
+                        "start": scene["start"],
+                        "end": scene["end"],
                         "audio_transcript": "",
                         "audio_features": {},
                         "visual_description": "",
@@ -4815,7 +5309,7 @@ async def analyze_video(
                 _vce_whisper_model = None
 
                 async def _vce_run_whisper_cpu_stage() -> List[Dict[str, Any]]:
-                    nonlocal whisper_load_time, whisper_infer_time
+                    nonlocal whisper_load_time, whisper_infer_time, audio_timeline
                     nonlocal _vce_whisper_started_at, _vce_whisper_finished_at
                     _vce_whisper_started_at = time.perf_counter()
                     cache_key = _vce_whisper_cache_key(
@@ -4862,14 +5356,15 @@ async def analyze_video(
                         t_infer_start = time.perf_counter()
                         audio_res = await asyncio.to_thread(
                             w_model.transcribe,
-                            temp_path,
+                            str(audio_wav),
                             word_timestamps=word_timestamps,
                             condition_on_previous_text=False,
                             temperature=0.0,
                             compression_ratio_threshold=1.8,
                         )
                         whisper_infer_time = time.perf_counter() - t_infer_start
-                        result = audio_res.get("segments", []) or []
+                        result, audio_timeline = accept_audio_segments(
+                            audio_res.get("segments", []) or [], observed_audio, audio_samples, audio_packet_end)
                         set_job_progress(
                             job_id, "whisper_done", 25,
                             f"Whisper завершён: фрагментов речи {len(result)}",
@@ -4928,17 +5423,20 @@ async def analyze_video(
                     vlm_load_time = 0.0
 
                 set_job_progress(job_id, "scene_analysis", None, "Начинаем OCR и визуальный анализ сцен", indeterminate=True, stage_index=4, stage_count=6)
-                cap = cv2.VideoCapture(temp_path)
+                def _vce_open_presentation_reader():
+                    return TimestampVideoReader(temp_path, exact_index,
+                        source_presentation=source_presentation, decoder_anchor=decoder_anchor,
+                        presentation_witness=presentation_witness)
+                cap = _vce_open_presentation_reader() if (run_vlm or enable_apple_ocr) else None
 
                 _vce_vlm_scene_started_at = time.perf_counter()
                 first_frame_img = None
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ret, f_frame = cap.read()
-                if ret:
-                    f_frame = resize_keep_aspect(f_frame, vlm_resolution)
-                    first_frame_img = Image.fromarray(
-                        cv2.cvtColor(f_frame, cv2.COLOR_BGR2RGB)
-                    )
+                if cap is not None:
+                    first_display = scenes_raw[0].get("first_display_pts", original_timeline["offset"]) if scenes_raw else original_timeline["offset"]
+                    first_item = cap.read_at(float(first_display))
+                    if first_item is not None:
+                        f_frame = resize_keep_aspect(first_item[1], vlm_resolution)
+                        first_frame_img = Image.fromarray(cv2.cvtColor(f_frame, cv2.COLOR_BGR2RGB))
 
                 _vce_frame_prefetch_queue = None
                 _vce_frame_prefetch_stop = None
@@ -4950,9 +5448,13 @@ async def analyze_video(
                     from vce_core import ocr_s
                     if ocr_s.MODEL.is_file() and os.environ.get("VCE_DISABLE_OCR_S") != "1":
                         def _vce_ocr_s_input():
-                            for scene_index, item in enumerate(scenes_raw):
-                                limit = _vce_adaptive_keyframe_limit(item, keyframes_per_scene) if enable_adaptive_keyframes else keyframes_per_scene
-                                yield scene_index, sample_keyframes_for_scene(cap, item, base_res=vlm_resolution, max_frames=limit)
+                            reader = _vce_open_presentation_reader()
+                            try:
+                                for scene_index, item in enumerate(scenes_raw):
+                                    limit = _vce_adaptive_keyframe_limit(item, keyframes_per_scene) if enable_adaptive_keyframes else keyframes_per_scene
+                                    yield scene_index, sample_keyframes_for_scene(reader, item, base_res=vlm_resolution, max_frames=limit)
+                            finally:
+                                reader.release()
                         set_job_progress(job_id, "scene_analysis", None, "OCR-S: отбор кадров для VLM", indeterminate=True, stage_index=4, stage_count=6)
                         try:
                             _vce_ocr_s_selection, _vce_ocr_s_report = await asyncio.to_thread(
@@ -4977,7 +5479,8 @@ async def analyze_video(
                         max_frames_by_scene=[
                             _vce_adaptive_keyframe_limit(s, keyframes_per_scene) if enable_adaptive_keyframes else keyframes_per_scene for s in scenes_raw
                         ],
-                        queue_size=1,
+                        queue_size=1, source_presentation=source_presentation,
+                        decoder_anchor=decoder_anchor, presentation_witness=presentation_witness, exact_index=exact_index,
                     )
 
                 for idx, scene in enumerate(scenes_raw):
@@ -5146,13 +5649,11 @@ async def analyze_video(
                                     visual_description = clean_raw_visual_text(raw)
                                     visual_tags = {}
 
-                    if _vce_audio_only_fallback and idx == 0:
-                        visual_description = _vce_media_recovery_note
                     final_segments.append(
                         {
                             "scene_id": scene_id,
-                            "start": round(start_s, 2),
-                            "end": round(end_s, 2),
+                            "start": start_s,
+                            "end": end_s,
                             "audio_transcript": audio_text,
                             "audio_features": audio_features,
                             "visual_description": visual_description,
@@ -5302,7 +5803,8 @@ async def analyze_video(
                         global_summary_text = _vce_fallback_summary_excerpt(context_log)
 
                 set_job_progress(job_id, "release_models", 81, "Освобождаем память и готовим результат", stage_index=5, stage_count=6)
-                cap.release()
+                if cap is not None:
+                    cap.release()
                 print("🔓 GPU lock released.")
 
                 if ram_mode == "ram-":
@@ -5528,6 +6030,8 @@ async def analyze_video(
                 text_llm_result, backend=inference_backend, model=text_llm_model
             )
 
+        if source_snapshot(original_input_path)!=original_stat:
+            raise VideoTimelineError("packet_source_changed", "Original media changed before result publication")
         unassigned_asr = _vce_asr_unassigned_timing(scenes_raw, whisper_segments)
         if unassigned_asr:
             text_report_content += "\n--- ASR: РЕЧЬ БЕЗ ТОЧНОЙ ПРИВЯЗКИ К СЦЕНЕ ---\n"
@@ -5602,7 +6106,9 @@ async def analyze_video(
         json_payload = {
                 "meta": {
                     "source": source_name,
-                    "asr_diagnostics": {"unassigned_timing_segments": unassigned_asr},
+                    "asr_diagnostics": {"unassigned_timing_segments": unassigned_asr,
+                                        **({"audio_timeline":audio_timeline} if audio_timeline else {})},
+                    **({"media_recovery_note":_vce_media_recovery_note} if _vce_media_recovery_note else {}),
                     "duration": round(video_duration, 2),
                     "process_time": round(process_duration, 2),
                     "global_summary": global_summary_text,
@@ -5752,10 +6258,32 @@ async def analyze_video(
                 # OpenCV may already have released the capture after a read failure.
                 pass
         CANCEL_EVENTS.pop(job_id, None)
+        holder = locals().get("audio_holder")
+        preparing = locals().get("audio_prepare_task")
+        if holder is None and preparing is not None:
+            try:
+                await asyncio.shield(preparing)
+                holder = audio_context
+            except (Exception, asyncio.CancelledError) as cleanup_error:
+                print(f"[VCE cleanup] Clocked audio preparation ended during cleanup: {cleanup_error!r}", flush=True)
+        if holder is not None:
+            try:
+                await asyncio.to_thread(holder.__exit__, None, None, None)
+            except Exception as cleanup_error:
+                print(f"[VCE cleanup] Clocked audio cleanup failed: {cleanup_error!r}", flush=True)
+        owned = []
+        if owns_temp_path and temp_path:
+            owned.append(temp_path)
+        original = locals().get("original_input_path")
+        if locals().get("original_owned") and original and not any(
+                Path(path).resolve()==Path(original).resolve() for path in owned):
+            owned.append(original)
         if stuck_prefetch:
-            _vce_defer_prefetch_cleanup(_vce_pf_thread, None, temp_path if owns_temp_path else None)
-        elif owns_temp_path and temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
+            _vce_defer_prefetch_cleanup(_vce_pf_thread, None, tuple(owned))
+        else:
+            for path in owned:
+                if os.path.exists(path):
+                    os.remove(path)
         for _vce_diagnostic_variable, _vce_diagnostic_token in reversed(_vce_diagnostic_tokens):
             _vce_diagnostic_variable.reset(_vce_diagnostic_token)
 
