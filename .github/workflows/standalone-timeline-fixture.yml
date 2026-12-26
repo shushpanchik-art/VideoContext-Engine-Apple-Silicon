@@ -1,0 +1,68 @@
+name: Standalone timeline fixture compatibility
+
+on:
+  pull_request:
+    branches: [fix/single-presentation-clock-standalone]
+    paths:
+      - ".github/workflows/standalone-timeline-fixture.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  timeline-fixtures:
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.11.9"
+      - name: Verify exact reviewed fixture and Apple Silicon toolchain
+        run: |
+          uname -m
+          sw_vers
+          test "$(uname -m)" = arm64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcodebuild -version | grep -Fx 'Xcode 27.2'
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-version
+          test "$(xcrun --sdk macosx --show-sdk-version)" = 27.2
+          git rev-parse HEAD
+          test "$BASE_SHA" = a0547937a96e00b6a0823d34993906c73fe9c5a5
+          shasum -a 256 -c <<'EOF'
+          d4ef6934114dc095a3e9cc27b1d617c8f7f5bb89971addf89f9c4bfedd0f65a1  VideoContextEngine_v3.19.py
+          32da3b79b326392a911206955c45a067169fe699ed33479887bbe35b7e119a0f  tests/test_single_presentation_clock.py
+          b58d78a58db78ed3735ee22a14322dc8a758a0c534a3236247d38a52d452d06c  vce_core/observed_audio.py
+          131622ab85b10b235b33d89cf465894c639a2a7045e2c85337468ea96ed60375  vce_core/presentation_pcm.py
+          ce4c3a438f85ca5ae0a650ad71b0d374bce61033be2baa4793977ab79094ed9e  vce_core/source_frame_clock.py
+          0f9fdbb1e04241ab1b0711c529b27ec44409a676ebb3fdca2c985250977b20f1  vce_core/standalone_timeline.py
+          e2fdb137356a9d2fa104e31361cd0d49d0ffba645d8f951f57308dd03b1f6d2b  vce_core/video_timeline_error.py
+          EOF
+      - name: Install fixture-only public dependencies
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
+          ffmpeg -version | grep -E '^ffmpeg version (9\.0\.2|9\.1)([^0-9.]|$)'
+          ffprobe -version | grep -E '^ffprobe version (9\.0\.2|9\.1)([^0-9.]|$)'
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -E '[[:space:]]libx264[[:space:]]'
+          python -m venv "$RUNNER_TEMP/timeline-fixture-venv"
+          "$RUNNER_TEMP/timeline-fixture-venv/bin/python" -m pip install --only-binary=:all: --no-deps numpy==2.4.6 Pillow==13.0.0 opencv-python-headless==5.1.0.95
+          "$RUNNER_TEMP/timeline-fixture-venv/bin/python" -m pip check
+          "$RUNNER_TEMP/timeline-fixture-venv/bin/python" -c 'import sys,cv2,numpy,PIL; print(sys.version,cv2.__version__,numpy.__version__,PIL.__version__); assert cv2.videoio_registry.hasBackend(cv2.CAP_FFMPEG)'
+      - name: Execute exact 14 tiny-media fixtures in both Python modes
+        run: |
+          PY="$RUNNER_TEMP/timeline-fixture-venv/bin/python"
+          CHECK='import unittest; s=unittest.defaultTestLoader.discover("tests", pattern="test_single_presentation_clock.py"); r=unittest.TextTestRunner(verbosity=2).run(s); print("Executed",r.testsRun,"skipped",len(r.skipped)); raise SystemExit(0 if r.wasSuccessful() and r.testsRun==14 and not r.skipped else 1)'
+          if "$PY" -B -c "$CHECK"; then normal=0; else normal=$?; fi
+          if "$PY" -B -O -c "$CHECK"; then optimized=0; else optimized=$?; fi
+          echo "normal=$normal optimized=$optimized"
+          test "$normal" -eq 0 && test "$optimized" -eq 0
