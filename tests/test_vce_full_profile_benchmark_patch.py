@@ -36,7 +36,6 @@ def build_base_fields():
         "word_timestamps": True,
         "enable_audio_features": True,
         "enable_apple_ocr": True,
-        "enable_ffmpeg_ocr": True,
         "text_llm_enabled": True,
         "generate_summary": True,
     }
@@ -99,7 +98,7 @@ class VCEBenchmarkRunnerPatchTests(unittest.TestCase):
         self.assertTrue(fields["enable_audio_features"])
         self.assertTrue(fields["skip_visual"])
         self.assertFalse(fields["enable_apple_ocr"])
-        self.assertFalse(fields["enable_ffmpeg_ocr"])
+        self.assertNotIn("enable_ffmpeg_ocr", fields)
         self.assertFalse(fields["text_llm_enabled"])
         self.assertFalse(fields["generate_summary"])
 

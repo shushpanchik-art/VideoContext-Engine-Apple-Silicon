@@ -1,3 +1,4 @@
+"""Historical memory-safety overlay on synthetic legacy engine/settings, not current defaults."""
 from __future__ import annotations
 
 import ast

@@ -70,7 +70,7 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
             "analysis_mode", "skip_audio", "skip_visual", "vlm_model", "whisper_model",
             "vlm_resolution", "scene_threshold", "min_scene_duration", "max_scene_duration",
             "keyframes_per_scene", "vlm_max_tokens_scene", "vlm_max_tokens_summary",
-            "enable_apple_ocr", "enable_ffmpeg_ocr", "ffmpeg_ocr_interval", "ffmpeg_ocr_workers",
+            "enable_apple_ocr", "enable_ffmpeg_ocr",
             "whisper_acceleration", "enable_audio_features", "generate_summary", "generate_txt",
             "generate_json", "word_timestamps", "text_llm_enabled", "enable_stage_timing",
             "enable_adaptive_keyframes", "enable_ocr_cache", "runtime_profile",
@@ -83,11 +83,23 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
         self.assertEqual(fields["vlm_resolution"], 1280)
         self.assertEqual(fields["keyframes_per_scene"], 1)
         self.assertTrue(fields["enable_apple_ocr"])
-        self.assertTrue(fields["enable_ffmpeg_ocr"])
-        self.assertEqual(fields["ffmpeg_ocr_workers"], 3)
+        self.assertNotIn("enable_ffmpeg_ocr", fields)
+        self.assertNotIn("ffmpeg_ocr_workers", fields)
+        self.assertNotIn("ffmpeg_ocr_interval", fields)
         self.assertTrue(fields["enable_stage_timing"])
         self.assertFalse(fields["generate_txt"])
         self.assertFalse(fields["generate_json"])
+
+    def test_retired_ocr_is_not_resent_or_silently_enabled(self):
+        keys = ("enable_apple_ocr", "enable_ffmpeg_ocr", "ffmpeg_ocr_workers",
+                "ffmpeg_ocr_interval", "ffmpeg_ocr_timeout", "tesseract_timeout")
+        properties = {key: {} for key in keys}
+        old = {"enable_ffmpeg_ocr": False, "ffmpeg_ocr_workers": 4, "ffmpeg_ocr_interval": 2}
+        fields, _ = BENCH.build_base_fields(properties, old, 32 * 1024**3)
+        self.assertEqual(fields, {"enable_apple_ocr": True})
+        self.assertEqual(old["ffmpeg_ocr_workers"], 4)
+        with self.assertRaisesRegex(ValueError, "OCR удалён"):
+            BENCH.build_base_fields(properties, {**old, "enable_ffmpeg_ocr": True}, 32 * 1024**3)
 
     def test_baseline_does_not_validate_experiment_controls(self):
         self.assertEqual([row[0] for row in BENCH.build_plan({}, {}, baseline_only=True)], ["baseline"])
@@ -115,7 +127,7 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
         properties = {key: {} for key in ("vlm_resolution", "enable_ffmpeg_ocr")}
         fields, _ = BENCH.build_base_fields(properties, {"ffmpeg_ocr_available": False}, 16 * 1024**3)
         self.assertEqual(fields["vlm_resolution"], 768)
-        self.assertFalse(fields["enable_ffmpeg_ocr"])
+        self.assertNotIn("enable_ffmpeg_ocr", fields)
 
     def test_experiments_are_one_factor_at_a_time_then_combined(self):
         properties = {key: {} for key in (

@@ -15,7 +15,8 @@ PACKAGE="$STAGE/$NAME"
 mkdir "$PACKAGE"
 git -C "$ROOT" archive "$REVISION" -- \
   VideoContextEngine_v3.19.py videocontext_web_ui.html requirements.txt requirements-apple-silicon.txt \
-  vce_core config/videocontext_settings.apple_silicon.example.json \
+  vce_core config/videocontext_settings.apple_silicon.example.json config/videocontext_settings.local-example.json \
+  tests/test_vce_standalone_apple_ocr_only.py \
   'macos/VideoContext Engine.app' macos/install_video_context_mac.command macos/installer.py \
   scripts/install_vce_clean.command scripts/install_vce_recognition_languages_patch.command \
   patches/patch_vce_stop_and_mps.py patches/vce-recognition-languages-patcher.tar.gz \

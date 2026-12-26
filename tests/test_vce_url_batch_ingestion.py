@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Historical URL overlay with isolated synthetic filesystem cleanup, not current runtime."""
 import sys
 import unittest
 from pathlib import Path

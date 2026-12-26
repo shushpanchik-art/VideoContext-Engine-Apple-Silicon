@@ -21,19 +21,16 @@ PARAMS = {
     "keyframes_per_scene": (1, 5, [1, 2, 3, 4, 5]),
     "vlm_max_tokens_scene": (16, 1024, [128, 220, 384, 512, 768]),
     "vlm_max_tokens_summary": (16, 2048, [128, 256, 512, 1024, 1536]),
-    "ffmpeg_ocr_interval": (1, 60, [1, 2, 5, 10, 20]),
 }
 PROMPT_LIMITS = {"visual_user_prompt": 1000, "summary_user_prompt": 2000}
 PUBLIC_SETTING_KEYS = {
     "vlm_resolution", "scene_threshold", "min_scene_duration", "max_scene_duration",
     "keyframes_per_scene", "vlm_max_tokens_scene", "vlm_max_tokens_summary",
-    "ffmpeg_ocr_interval", "ffmpeg_ocr_workers", "enable_ffmpeg_ocr",
     "vlm_model", "whisper_model", "whisper_acceleration", "analysis_mode",
     "skip_audio", "skip_visual", "enable_apple_ocr", "enable_audio_features",
     "generate_summary", "text_llm_enabled", "text_llm_model",
     "text_llm_max_tokens", "generate_json", "generate_txt",
 }
-# OCR worker field is detected from the local API's OpenAPI schema; names are not guessed.
 def now(): return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 def sha256_file(path):
     h=hashlib.sha256()
@@ -147,46 +144,16 @@ def apply_prompt_limits(current, props):
                             "method": "omitted; identical OpenAPI default verified"}
     return effective, adjustments
 
-def pick_worker_field(props):
-    for name,info in props.items():
-        text=(name+" "+str(info.get("description",""))).lower()
-        if ("worker" in text or "parallel" in text) and ("tesseract" in text or "ocr" in text):
-            return name
-    return None
-def make_plan(current, worker_field, props):
+def make_plan(current, props):
+    if form_boolean(current.get("enable_ffmpeg_ocr")):
+        raise ValueError("Дополнительный OCR удалён. Для новых анализов выберите Apple Vision.")
     plan=[("baseline",{})]
     for key in PARAMS:
         if key not in props:
             raise RuntimeError(f"Параметр {key!r} отсутствует в OpenAPI локального движка. Не буду подменять его другим параметром.")
         for i,value in enumerate(five_values(key,current.get(key,PARAMS[key][2][2]),props[key]),1):
             plan.append((f"{key}-{i}",{key:value}))
-    if worker_field:
-        if worker_field not in props:
-            raise RuntimeError("Поле числа OCR-воркеров не подтверждено OpenAPI.")
-        schema = props[worker_field]
-        lo, hi = max(1, math.ceil(schema.get("minimum", 1))), min(8, math.floor(schema.get("maximum", 8)))
-        if lo > hi:
-            raise ValueError("Пустой диапазон числа OCR-воркеров.")
-        center = current.get(worker_field, 2)
-        if type(center) is not int:
-            center = 2
-        candidates = [lo, center - 1, center, center + 1, hi, *range(lo, hi + 1)]
-        values = list(dict.fromkeys(max(lo, min(hi, value)) for value in candidates))
-        for index, value in enumerate(values[:5], 1):
-            plan.append((f"{worker_field}-{index}", {worker_field: value}))
-    else:
-        raise RuntimeError("OpenAPI локального движка не объявляет поле параллельных Tesseract/OCR-воркеров; остановка вместо выдумывания имени.")
-    # Explicit baseline comparison with optional FFmpeg/Tesseract OCR toggled.
-    ocr_field=None
-    for name,info in props.items():
-        text=(name+" "+str(info.get("description",""))).lower()
-        if "ffmpeg" in text and "ocr" in text and any(w in text for w in ("enable","additional","tesseract","experimental")):
-            if info.get("type")=="boolean" or "bool" in str(info.get("type","")).lower():
-                ocr_field=name; break
-    if not ocr_field:
-        raise RuntimeError("OpenAPI не подтверждает boolean-переключатель дополнительного FFmpeg/Tesseract OCR.")
-    plan.append((f"{ocr_field}-opposite", {ocr_field: not form_boolean(current.get(ocr_field))}))
-    return plan,ocr_field
+    return plan
 def await_analysis(response, fields, record, base_url):
     if isinstance(response, dict) and not (response.get("detail") or response.get("error")):
         job_id = response.get("job_id") or response.get("task_id") or response.get("progress_id")
@@ -219,8 +186,11 @@ def await_analysis(response, fields, record, base_url):
 
 
 def run_one(name, overrides, current, props, video, results_dir, index, total, run_id, base_url):
-    fields = {key: current[key] for key in props if key in current and current[key] is not None}
-    fields.update(overrides)
+    retired = {"enable_ffmpeg_ocr", "ffmpeg_ocr_workers", "ffmpeg_ocr_interval", "ffmpeg_ocr_timeout", "tesseract_timeout"}
+    if form_boolean(overrides.get("enable_ffmpeg_ocr", current.get("enable_ffmpeg_ocr"))):
+        raise ValueError("Дополнительный OCR удалён. Для новых анализов выберите Apple Vision.")
+    fields = {key: current[key] for key in props if key not in retired and key in current and current[key] is not None}
+    fields.update({k:v for k,v in overrides.items() if k not in retired})
     fields.update({"video_url": "", "response_format": "json", "generate_txt": False, "generate_json": False})
     # The benchmark stores its own JSON. All analysis choices, including the
     # summary switch, come from the frozen base settings and the one override.
@@ -314,11 +284,10 @@ def main():
             f"{adjustment['api_max_characters']}); используется побайтно совпадающий default API.",
             file=sys.stderr,
         )
-    worker = pick_worker_field(props)
-    plan, ocr_field = make_plan(current, worker, props)
+    plan = make_plan(current, props)
     print(
         f"Preflight OK. План: {len(plan)} прогонов; файл {video.name}; "
-        f"OCR toggle={ocr_field}; workers={worker}."
+        "OCR: Apple Vision."
     )
     if args.dry_run:
         for index, (name, overrides) in enumerate(plan, 1):

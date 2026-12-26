@@ -8,9 +8,9 @@
 curl -fsSL https://raw.githubusercontent.com/shushpanchik-art/VideoContext-Engine-Apple-Silicon/main/scripts/install_video_context_engine.command -o /tmp/install_video_context_engine.command && bash /tmp/install_video_context_engine.command
 ```
 
-Закройте приложение, остановите прежний сервер и введите `STOP` до начала установки. Установщик получает `main` один раз и печатает выбранный SHA. Runtime, Web UI, патчеры, launcher и исходник Swift берутся из этого checkout. Homebrew устанавливает Python 3.11 и FFmpeg, Tesseract остаётся по выбору.
+Закройте приложение, остановите прежний сервер и введите `STOP` до начала установки. Установщик получает `main` один раз и печатает выбранный SHA. Runtime, Web UI, патчеры, launcher и исходник Swift берутся из этого checkout. Homebrew устанавливает Python 3.11 и FFmpeg. Дополнительный OCR через Tesseract удалён.
 
-При первой установке проект создаётся в `~/VideoContext-Engine`. При обновлении создаётся отдельный каталог рядом, где venv сразу получает окончательный абсолютный путь. Существующий checkout, пользовательские материалы и журналы остаются на месте. Установщик переносит настройки и сохранённый языковой архив, применяет патчи, проверяет зависимости и собирает приложение. Для прежнего локального архива можно явно задать `VCE_LANGUAGE_BUNDLE`. Неопознанные изменения отслеживаемых файлов требуют разбора перед обновлением.
+При первой установке проект создаётся в `~/VideoContext-Engine`. При обновлении создаётся отдельный каталог рядом, где venv сразу получает окончательный абсолютный путь. Существующий checkout, пользовательские материалы и журналы остаются на месте. Установщик переносит настройки без переписывания старого OCR-профиля, проверяет зависимости и собирает приложение. Штатный старый языковой архив сохраняется в прежнем checkout, но не применяется к новой сборке. Пользовательский языковой архив или параметр `VCE_LANGUAGE_BUNDLE` требуют отдельного согласованного переноса; неопознанные изменения отслеживаемых файлов по-прежнему требуют разбора перед обновлением.
 
 Для установки в «Программы» потребуется разрешение macOS. Проверяется подпись, затем принадлежность локального порта новому процессу и содержимое `/ui`. После запуска установленного приложения регистрируется новый путь. При ошибке восстанавливаются прежнее приложение и изменённые файлы прямой установки. Системные зависимости, установленные Homebrew, остаются доступны.
 
@@ -26,8 +26,6 @@ VCE_PROJECT_DIR="$HOME/VideoContext-Engine-Public" bash /tmp/install_video_conte
 
 ```bash
 brew install python@3.11 ffmpeg
-# Tesseract необязателен:
-brew install tesseract
 
 git clone https://github.com/shushpanchik-art/VideoContext-Engine-Apple-Silicon.git ~/VideoContext-Engine
 cd ~/VideoContext-Engine
@@ -36,7 +34,6 @@ source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt -r requirements-apple-silicon.txt
 cp config/videocontext_settings.apple_silicon.example.json videocontext_settings.json
-bash scripts/install_vce_recognition_languages_patch.command
 bash macos/install_video_context_mac.command
 ```
 
@@ -54,7 +51,7 @@ bash macos/install_video_context_mac.command
 
 ## Языки и OCR
 
-Tesseract показывает только реально установленные traineddata. Установщик предлагает поставить Tesseract; дополнительные языки могут требовать отдельной установки данных. Apple Vision поддерживает только языки, доступные текущей версии macOS. Whisper использует языковой набор модели; VLM/LLM получают разрешённый список как инструкцию, а не как гарантию семантической точности.
+Apple Vision поддерживает только языки, доступные текущей версии macOS. Whisper использует языковой набор модели; VLM/LLM получают разрешённый список как инструкцию, а не как гарантию семантической точности.
 
 ## Что публикуется и что остаётся локально
 

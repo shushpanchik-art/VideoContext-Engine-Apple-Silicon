@@ -1,3 +1,4 @@
+"""Historical speed overlay on synthetic legacy settings; current bundle metadata and shell syntax checked separately."""
 from __future__ import annotations
 
 import importlib.util

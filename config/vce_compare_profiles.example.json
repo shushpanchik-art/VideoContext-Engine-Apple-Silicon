@@ -21,14 +21,6 @@
       "settings": {
         "vlm_model": "mlx-community/Qwen3-VL-4B-Instruct-4bit"
       }
-    },
-    {
-      "name": "ffmpeg-ocr-on",
-      "settings": {
-        "enable_ffmpeg_ocr": true,
-        "ffmpeg_ocr_interval": 5,
-        "ffmpeg_ocr_workers": 2
-      }
     }
   ]
 }

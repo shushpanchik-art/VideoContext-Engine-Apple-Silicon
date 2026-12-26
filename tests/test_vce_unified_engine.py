@@ -5,7 +5,9 @@ import asyncio
 from contextlib import asynccontextmanager
 import math
 import re
+import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -128,19 +130,17 @@ class UnifiedEngineTests(unittest.TestCase):
                 self.assertEqual(result, [{"start": 0.0, "end": end}])
                 self.assertTrue(capture.released)
 
-    def test_ocr_dedup_keeps_changed_sign_and_ratio_delimiter(self):
-        namespace = definitions("_vce_merge_ocr_sources", "_vce_ffmpeg_ocr_scene_text")
+    def test_apple_ocr_dedup_keeps_changed_sign_and_ratio_delimiter(self):
         plus, minus = "Температура: +5 °C", "Температура: -5 °C"
         ratio, range_ = "Шкала: 1:20", "Шкала: 1-20"
-        merged = namespace["_vce_merge_ocr_sources"](f"{plus}\n{ratio}", f"{plus}\n{minus}\n{range_}")
-        self.assertEqual(merged.splitlines().count(plus), 1)
-        self.assertIn(minus, merged)
-        self.assertIn(range_, merged)
-        scene = namespace["_vce_ffmpeg_ocr_scene_text"](
-            [{"time": n, "text": value} for n, value in enumerate((plus, minus, plus))],
-            0, 10,
-        )
-        self.assertEqual(scene, f"{plus}\n{minus}")
+        rows = [(value, .99) for value in (plus, ratio, plus, minus, range_, minus)]
+        fake = SimpleNamespace(ocrmac=SimpleNamespace(OCR=lambda *a, **kw: SimpleNamespace(recognize=lambda: rows)))
+        namespace = definitions("apple_vision_ocr", Image=SimpleNamespace(Image=object),
+                                _vce_effective_vision_locales=lambda _: ["ru-RU"],
+                                setting=lambda _key, fallback: fallback)
+        with patch.dict(sys.modules, {"ocrmac": fake}):
+            text = namespace["apple_vision_ocr"](object())
+        self.assertEqual(text, "\n".join((plus, ratio, minus, range_)))
 
     def test_asr_whole_file_retains_git_arguments(self):
         analyze = next(node for node in TREE.body if getattr(node, "name", None) == "analyze_video")

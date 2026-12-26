@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vce_core.benchmark_contract import FAILED_STATUSES, analysis_response_problem, markdown_profile, required_stage_problem
+from vce_core.benchmark_contract import FAILED_STATUSES, analysis_response_problem, form_boolean, markdown_profile, required_stage_problem
 
 DEFAULT_VIDEO = Path.home() / "Downloads" / "video.mp4"  # override via --video or VCE_VIDEO_PATH
 DEFAULT_PROJECT = Path(__file__).resolve().parents[1]
@@ -43,9 +43,9 @@ PARALLEL_PROFILE = "mlx_parallel"
 REQUEST_TIMEOUT_SECONDS = 6 * 60 * 60
 DEFAULT_API = "http://127.0.0.1:7555"
 DEFAULT_OUTPUT = Path.home() / "Downloads" / "VCE_Full_Profile_Benchmark"
-FORM_EXCLUDE = {"video_file", "local_video_token", "video_url", "job_id"}
+FORM_EXCLUDE = {"video_file", "local_video_token", "video_url", "job_id", "enable_ffmpeg_ocr", "ffmpeg_ocr_workers", "ffmpeg_ocr_interval", "ffmpeg_ocr_timeout", "tesseract_timeout"}
 PROMPT_FIELDS = {"visual_user_prompt", "summary_user_prompt"}
-DYNAMIC_SETTINGS = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "qwen35_text_stage_note"}
+DYNAMIC_SETTINGS = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "retired_ocr_notice", "qwen35_text_stage_note"}
 
 
 def now_iso() -> str:
@@ -221,6 +221,8 @@ def encode_form(value: Any) -> str:
 
 
 def build_base_fields(properties: dict[str, Any], active: dict[str, Any], memory_bytes: int | None) -> tuple[dict[str, Any], list[str]]:
+    if form_boolean(active.get("enable_ffmpeg_ocr")):
+        raise ValueError("Дополнительный OCR удалён. Для новых анализов выберите Apple Vision.")
     fields: dict[str, Any] = {}
     for name, definition in properties.items():
         if name in FORM_EXCLUDE or name in PROMPT_FIELDS:
@@ -239,7 +241,6 @@ def build_base_fields(properties: dict[str, Any], active: dict[str, Any], memory
     # conservative packaged default on smaller unified-memory systems.
     ram_gib = memory_bytes / (1024 ** 3) if memory_bytes else None
     resolution = 1280 if ram_gib is not None and ram_gib >= 32 else 768
-    ffmpeg_available = active.get("ffmpeg_ocr_available") is True
     overrides: dict[str, Any] = {
         "analysis_mode": "full",
         "skip_audio": False,
@@ -254,9 +255,6 @@ def build_base_fields(properties: dict[str, Any], active: dict[str, Any], memory
         "vlm_max_tokens_scene": 1024,
         "vlm_max_tokens_summary": 2048,
         "enable_apple_ocr": True,
-        "enable_ffmpeg_ocr": ffmpeg_available,
-        "ffmpeg_ocr_interval": 5,
-        "ffmpeg_ocr_workers": 3,
         "whisper_acceleration": True,
         "enable_audio_features": True,
         "generate_summary": True,
@@ -826,7 +824,7 @@ def make_markdown(run_id: str, manifest: dict[str, Any], results: list[dict[str,
         "| Whisper | По данным ответа | Устройство и backend каждого прогона берутся из `meta.timings.whisper` |",
         "| VLM | По данным ответа | Backend и runtime device из ответа конкретного прогона |",
         "| Apple Vision OCR | аппаратный backend не раскрыт | Apple Vision API; нельзя достоверно приписать CPU, GPU или ANE по текущей телеметрии |",
-        "| FFmpeg/Tesseract OCR | CPU | FFmpeg + Tesseract CLI и ограниченные CPU workers, если фильтр/бинарники доступны |",
+        "| FFmpeg/Tesseract OCR (архив) | CPU | Только интерпретация исторических результатов; новый standalone не запускает этот OCR |",
         "| Text LLM | По данным ответа | Backend и runtime device из ответа конкретного прогона |",
         "| Keyframe prefetch | CPU | bounded CPU decode/resize worker; метрики worker/wait seconds |",
         "| Whisper + VLM overlap | Перекрытие этапов | runtime возвращает `whisper_vlm_overlap_seconds`; измеренное перекрытие пишется в таблицу этапов |",
@@ -888,7 +886,7 @@ def main() -> int:
             raise RuntimeError("Диагностики Whisper-only и Skip-audio несовместимы.")
         base_fields.update(analysis_mode="whisper_ocr", skip_audio=False, word_timestamps=True,
                            enable_audio_features=True, skip_visual=True, enable_apple_ocr=False,
-                           enable_ffmpeg_ocr=False, text_llm_enabled=False, generate_summary=False)
+                           text_llm_enabled=False, generate_summary=False)
     plan = build_plan(base_fields, properties, include_combined=not args.no_combined,
                       baseline_only=args.baseline_only or os.environ.get("VCE_BENCH_ONLY_BASELINE") == "1")
     video_duration = ffprobe_duration(video)
@@ -918,7 +916,6 @@ def main() -> int:
         "settings_sha256": sha256_file(settings_path), "api_url": api_url,
         "server_log": str(log_path.path) if log_path else None, "server_log_pid": log_path.pid if log_path else None,
         "active_settings_differences_vs_file": differences, "missing_openapi_fields": missing_fields,
-        "ffmpeg_ocr_available": active_settings.get("ffmpeg_ocr_available"), "ffmpeg_ocr_reason": active_settings.get("ffmpeg_ocr_reason"),
         "base_profile": base_fields, "plan": [{"key": k, "label": label, "overrides": changes} for k, label, changes in plan],
         "progress_path_template": progress_template or None, "powermetrics_mode": pow_mode,
         "note": "Settings are read-only. API active settings are authoritative. Raw responses and telemetry remain local.",
@@ -958,7 +955,7 @@ def main() -> int:
     print("Видео: %.2f MiB; длительность: %s s" % (manifest["video_size_mib"], video_duration if video_duration is not None else "unknown"))
     print("Unified memory:", manifest["memory_gib"], "GiB; profile resolution:", base_fields.get("vlm_resolution"))
     print("API:", api_url, "| server log:", log_path.path if log_path else "не запрошен")
-    print("powermetrics:", pow_mode, "| OCR FFmpeg available:", active_settings.get("ffmpeg_ocr_available"))
+    print("powermetrics:", pow_mode, "| OCR: Apple Vision")
     if differences:
         print("WARN: локальный settings.json отличается от live API; для тестов используется active API settings.")
         json_write(run_root / "settings_mismatch_warning.json", differences)

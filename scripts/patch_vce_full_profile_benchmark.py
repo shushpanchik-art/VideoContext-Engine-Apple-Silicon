@@ -121,7 +121,6 @@ def build_base_fields(*args, **kwargs):
     # Isolate Whisper from concurrent visual/secondary model work.
     _vce_fields['skip_visual'] = True
     _vce_fields['enable_apple_ocr'] = False
-    _vce_fields['enable_ffmpeg_ocr'] = False
     _vce_fields['text_llm_enabled'] = False
     _vce_fields['generate_summary'] = False
     return _vce_fields, _vce_missing''',

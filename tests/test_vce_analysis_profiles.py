@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Historical analysis-profile overlay and mocked legacy OCR transform; not current supported OCR."""
 from __future__ import annotations
 import importlib.util
 import ast
