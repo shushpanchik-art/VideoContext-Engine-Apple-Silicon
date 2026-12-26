@@ -75,9 +75,24 @@ permissions:
 
 jobs:
   native-swift-compile:
-    runs-on: macos-latest
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
+      - name: Verify Apple Silicon and Xcode 27.2 toolchain
+        run: |
+          uname -m
+          sw_vers
+          test "$(uname -m)" = arm64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcodebuild -version | grep -Fx 'Xcode 27.2'
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-version
+          test "$(xcrun --sdk macosx --show-sdk-version)" = 27.2
+          git rev-parse HEAD
+          shasum -a 256 "macos/VideoContext Engine.app/Contents/Resources/VideoContextStatusBar.swift"
       - name: Compile AppKit/WebKit status-bar app
         run: |
           xcrun swiftc -O "macos/VideoContext Engine.app/Contents/Resources/VideoContextStatusBar.swift" \
