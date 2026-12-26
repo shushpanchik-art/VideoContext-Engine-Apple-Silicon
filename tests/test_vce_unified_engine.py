@@ -24,28 +24,35 @@ def definitions(*names, **stubs):
     return namespace
 
 
+class VideoTimelineError(ValueError):
+    def __init__(self, reason, message, **measurements):
+        super().__init__(message)
+        self.reason = reason
+        self.measurements = measurements
+
+
 class Capture:
-    def __init__(self, fps, count):
+    """Synthetic decoder with explicit presentation timestamps, no seek."""
+    def __init__(self, fps, pts, end=None):
         self.fps = fps
-        self.count = count
+        self.pts = tuple(pts)
+        self.end = end
         self.index = 0
         self.released = False
+        self.scan_closed = False
 
     def isOpened(self):
         return True
 
     def get(self, prop):
-        if prop == "count":
-            return self.count
         if prop == "fps":
             return self.fps
-        return self.index * 1000 / self.fps
-
-    def set(self, _prop, milliseconds):
-        self.index = round(milliseconds * self.fps / 1000)
+        if prop == "time":
+            return self.pts[self.index - 1] * 1000.0
+        raise AssertionError(f"unexpected decoder property: {prop}")
 
     def read(self):
-        if self.index >= self.count:
+        if self.index >= len(self.pts):
             return False, None
         self.index += 1
         return True, SimpleNamespace(shape=(2, 2))
@@ -56,15 +63,32 @@ class Capture:
 
 def scene_detectors(capture):
     cv2 = SimpleNamespace(
-        VideoCapture=lambda _: capture, CAP_PROP_FPS="fps", CAP_PROP_FRAME_COUNT="count",
+        VideoCapture=lambda _: capture, CAP_PROP_FPS="fps",
         CAP_PROP_POS_MSEC="time", HISTCMP_CORREL=0, compareHist=lambda *_: 1.0,
     )
+    snapshot = object()
+    timeline = dict(offset=0.0, end=capture.end, origin=0.0,
+                    source_snapshot=snapshot, single_video=True,
+                    first_video_start_pts=0, time_base="1/1000")
+    def scan(path, info, timeout):
+        if path != "synthetic" or info["single_source_start_pts"] != 0:
+            raise AssertionError("not the synthetic original source")
+        return SimpleNamespace(index=SimpleNamespace(start=0, scale=.001),
+                               first_tick=lambda: 0,
+                               close=lambda: setattr(capture, "scan_closed", True))
     return definitions(
+        "TimestampVideoReader",
         "detect_scenes",
         "_vce_detect_scenes_fast",
-        cv2=cv2,
+        cv2=cv2, Path=Path,
         np=SimpleNamespace(isfinite=math.isfinite),
         compute_hsv_histogram=lambda _: object(),
+        _vce_video_timeline=lambda _: timeline,
+        source_snapshot=lambda _: snapshot,
+        SourceFrameScan=scan,
+        _vce_bounded_timeout_seconds=lambda _name, default, *_: default,
+        _VCE_FFPROBE_PTS_TOLERANCE_SECONDS=2e-6,
+        VideoTimelineError=VideoTimelineError,
     )
 
 
@@ -117,18 +141,42 @@ class UnifiedEngineTests(unittest.TestCase):
         ]
         for name in ("detect_scenes", "_vce_detect_scenes_fast"):
             with self.subTest(detector=name):
-                capture = Capture(25.0, 120)
+                capture = Capture(25.0, (i / 25.0 for i in range(120)), end=4.8)
                 result = scene_detectors(capture)[name]("synthetic", 0.15, 1.5, 2.0)
                 self.assertEqual(result, expected)
                 self.assertTrue(capture.released)
 
     def test_short_low_fps_and_invalid_fps_still_close_the_only_scene(self):
-        for fps, count, end in ((25.0, 10, 0.4), (0.5, 1, 2.0), (float("nan"), 1, 0.04)):
-            with self.subTest(fps=fps):
-                capture = Capture(fps, count)
-                result = scene_detectors(capture)["detect_scenes"]("synthetic", 0.15, 1.5, 20)
-                self.assertEqual(result, [{"start": 0.0, "end": end}])
-                self.assertTrue(capture.released)
+        for fps, pts, known_end, end in (
+            (25.0, tuple(i / 25.0 for i in range(10)), None, 0.4),
+            (0.5, (0.0,), None, 2.0),
+            (float("nan"), (0.0,), 0.04, 0.04),
+            (float("nan"), (0.0, 0.2), None, 0.4),
+        ):
+            for name in ("detect_scenes", "_vce_detect_scenes_fast"):
+                with self.subTest(detector=name, fps=fps, pts=pts):
+                    capture = Capture(fps, pts, end=known_end)
+                    result = scene_detectors(capture)[name]("synthetic", 0.15, 1.5, 20)
+                    self.assertEqual(len(result), 1)
+                    self.assertEqual(result[0]["start"], 0.0)
+                    self.assertAlmostEqual(result[0]["end"], end)
+                    self.assertTrue(capture.released)
+                    self.assertTrue(capture.scan_closed)
+
+    def test_unknown_end_and_non_increasing_pts_not_fabricated(self):
+        for fps, pts, reason in (
+            (float("nan"), (0.0,), "packet_duration_unknown"),
+            (25.0, (0.0, 0.04, 0.04), "non_monotonic_pts"),
+            (25.0, (0.0, 0.08, 0.04), "non_monotonic_pts"),
+        ):
+            for name in ("detect_scenes", "_vce_detect_scenes_fast"):
+                with self.subTest(detector=name, fps=fps, pts=pts):
+                    capture = Capture(fps, pts)
+                    with self.assertRaises(VideoTimelineError) as caught:
+                        scene_detectors(capture)[name]("synthetic", 0.15, 1.5, 20)
+                    self.assertEqual(caught.exception.reason, reason)
+                    self.assertTrue(capture.released)
+                    self.assertTrue(capture.scan_closed)
 
     def test_apple_ocr_dedup_keeps_changed_sign_and_ratio_delimiter(self):
         plus, minus = "Температура: +5 °C", "Температура: -5 °C"
@@ -151,7 +199,28 @@ class UnifiedEngineTests(unittest.TestCase):
             and ast.unparse(call.args[0]) == "w_model.transcribe"
         ]
         call, = calls
-        self.assertEqual(ast.unparse(call.args[1]), "temp_path")
+        self.assertEqual(ast.unparse(call.args[1]), "str(audio_wav)")
+        # Bind the argument to the actual owned clocked-audio context,
+        # not merely a variable with a matching name.
+        assigns = [n for n in ast.walk(analyze) if isinstance(n, ast.Assign)]
+        def values_for(target):
+            return [ast.unparse(n.value) for n in assigns
+                    if any(ast.unparse(t) == target for t in n.targets)]
+        owner, = [v for v in values_for("audio_context") if v.startswith("clocked_audio(")]
+        self.assertTrue(owner.startswith("clocked_audio(_vce_which_binary('ffmpeg'), original_input_path, presentation, ordinal=0,"))
+        self.assertIn("asyncio.create_task(asyncio.to_thread(audio_context.__enter__))",
+                      values_for("audio_prepare_task"))
+        self.assertEqual(values_for("(audio_wav, observed_audio, audio_samples, audio_packet_end)"),
+                         ["await asyncio.shield(audio_prepare_task)"])
+        self.assertIn("audio_context", values_for("audio_holder"))
+        accept, = [n for n in ast.walk(analyze) if isinstance(n, ast.Call)
+                   and ast.unparse(n.func) == "accept_audio_segments"]
+        self.assertEqual([ast.unparse(arg) for arg in accept.args[1:]],
+                         ["observed_audio", "audio_samples", "audio_packet_end"])
+        cleanup, = [n for n in ast.walk(analyze) if isinstance(n, ast.Call)
+                    and ast.unparse(n.func) == "asyncio.to_thread" and n.args
+                    and ast.unparse(n.args[0]) == "holder.__exit__"]
+        self.assertEqual([ast.unparse(arg) for arg in cleanup.args[1:]], ["None"] * 3)
         self.assertEqual(
             {kw.arg: ast.unparse(kw.value) for kw in call.keywords},
             {
