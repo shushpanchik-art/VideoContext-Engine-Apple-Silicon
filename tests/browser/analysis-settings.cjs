@@ -106,7 +106,8 @@ const entry = () => ({
     analysis_mode: 'full',
     generate_txt: true,
     generate_json: true,
-    enable_ffmpeg_ocr: true,
+    enable_apple_ocr: true,
+    retired_ocr_notice: "Дополнительный OCR удалён.",
   }));
   await retry;
   assert.equal(save.disabled, false);
@@ -128,16 +129,16 @@ const entry = () => ({
 
   const output = {text_llm: {status: 'success'}, txt_filename: 'report.txt', txt_download_id: 'txt',
     json_filename: 'report.json', json_download_id: 'json'};
-  for (const [mode, params, ffmpegOcr, state, message] of [
-    ['full', {analysis_mode: 'audio_only_fallback', run_vlm: false}, {available: true}, 'partial', /только аудио/],
-    ['full', {analysis_mode: 'full', run_vlm: false}, {available: true}, 'partial', /визуальный анализ/],
-    ['full', {analysis_mode: 'full', run_vlm: true, audio_auto_skipped: true}, {available: true}, 'partial', /аудиораспознавание/],
-    ['full', {analysis_mode: 'full', run_vlm: true}, {available: false}, 'partial', /OCR недоступен/],
-    ['ocr_only', {analysis_mode: 'ocr_only', run_vlm: false, audio_auto_skipped: true}, {available: true}, 'done', /Анализ завершён/],
-    ['full', {analysis_mode: 'full', run_vlm: true}, {available: true}, 'done', /Анализ завершён/],
+  for (const [mode, params, appleOcr, state, message] of [
+    ['full', {analysis_mode: 'audio_only_fallback', run_vlm: false}, {enabled: true, inference_time: 0.2}, 'partial', /только аудио/],
+    ['full', {analysis_mode: 'full', run_vlm: false}, {enabled: true, inference_time: 0.2}, 'partial', /визуальный анализ/],
+    ['full', {analysis_mode: 'full', run_vlm: true, audio_auto_skipped: true}, {enabled: true, inference_time: 0.2}, 'partial', /аудиораспознавание/],
+    ['full', {analysis_mode: 'full', run_vlm: true}, {enabled: true, inference_time: 0}, 'partial', /Не получено: JSON/],
+    ['ocr_only', {analysis_mode: 'ocr_only', run_vlm: false, audio_auto_skipped: true}, {enabled: true, inference_time: 0.2}, 'done', /Анализ завершён/],
+    ['full', {analysis_mode: 'full', run_vlm: true}, {enabled: true, inference_time: 0.2}, 'done', /Анализ завершён/],
   ]) {
     getElementById('cfg-analysis-mode').value = mode;
-    analysisResponse = {...output, meta: {params, timings: {ffmpeg_ocr: ffmpegOcr}}};
+    analysisResponse = {...output, ...(appleOcr.inference_time === 0 ? {json_filename: null, json_download_id: null} : {}), meta: {params, timings: {apple_ocr: appleOcr}}};
     const row = entry();
     await context.ui.processOne(row);
     assert.equal(row.state, state);

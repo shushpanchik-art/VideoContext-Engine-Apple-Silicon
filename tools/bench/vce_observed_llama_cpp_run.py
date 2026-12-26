@@ -34,15 +34,15 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools.bench.vce_runtime_watchdog import capture, local_listener_endpoint, pids_listening
 from vce_core.benchmark_contract import flatten_timing_metrics, skipped_stages
-from vce_core.benchmark_contract import FAILED_STATUSES, analysis_response_problem, required_stage_problem
+from vce_core.benchmark_contract import FAILED_STATUSES, analysis_response_problem, form_boolean, required_stage_problem
 
 DEFAULT_API = "http://127.0.0.1:7555"
 EMBEDDED_SETTINGS = Path.home() / "Library/Application Support/VideoContext Engine/settings.json"
 DEFAULT_SETTINGS = EMBEDDED_SETTINGS if EMBEDDED_SETTINGS.is_file() else ROOT / "videocontext_settings.json"
 REQUEST_TIMEOUT = 6 * 60 * 60
-READ_ONLY_SETTINGS = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "recognition_language_options",
+READ_ONLY_SETTINGS = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "retired_ocr_notice", "recognition_language_options",
                       "qwen35_text_stage_note"}
-FORM_EXCLUDE = {"video_file", "local_video_token", "video_url", "job_id"}
+FORM_EXCLUDE = {"video_file", "local_video_token", "video_url", "job_id", "enable_ffmpeg_ocr", "ffmpeg_ocr_workers", "ffmpeg_ocr_interval", "ffmpeg_ocr_timeout", "tesseract_timeout"}
 # The analyze endpoint's Form max_length limits can be shorter than saved prompts.
 # The local compare runner omits unchanged prompt fields and lets VCE use its persisted prompts.
 PERSISTED_PROMPT_FIELDS = {"visual_user_prompt", "summary_user_prompt"}
@@ -55,9 +55,6 @@ COMMON_BACKEND_SETTINGS = {
     "whisper_acceleration": True,
     "word_timestamps": True,
     "vlm_resolution": 1280,
-    "enable_ffmpeg_ocr": True,
-    "ffmpeg_ocr_interval": 5,
-    "ffmpeg_ocr_workers": 3,
     "enable_apple_ocr": True,
     "enable_stage_timing": True,
     "text_llm_enabled": True,
@@ -298,6 +295,8 @@ def get_form_schema(openapi: dict[str, Any]) -> tuple[dict[str, Any], str]:
 
 
 def resolve_form_fields(settings: dict[str, Any], properties: dict[str, Any], profile: str = "current") -> tuple[dict[str, Any], dict[str, Any]]:
+    if form_boolean(settings.get("enable_ffmpeg_ocr")):
+        raise ValueError("Дополнительный OCR удалён. Для новых анализов выберите Apple Vision.")
     fields: dict[str, Any] = {}
     origins: dict[str, str] = {}
     for name, definition in properties.items():

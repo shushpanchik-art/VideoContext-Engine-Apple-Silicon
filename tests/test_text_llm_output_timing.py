@@ -35,7 +35,7 @@ class TextLlmOutputTimingTests(unittest.TestCase):
         loader = endpoints["download_registered_output"]
         loader.decorator_list = []
         cls.loader = compile(ast.Module(
-            body=[loader, endpoints["_vce_public_runtime_summary"], endpoints["_vce_ffmpeg_ocr_frame_times"]],
+            body=[loader, endpoints["_vce_public_runtime_summary"]],
             type_ignores=[]
         ), str(ENGINE), "exec")
 
@@ -46,12 +46,12 @@ class TextLlmOutputTimingTests(unittest.TestCase):
             vlm_resolution scene_threshold min_scene_duration max_scene_duration analysis_mode
             run_vlm keyframes_per_scene enable_audio_features word_timestamps generate_summary
             vlm_max_tokens_scene vlm_max_tokens_summary txt_output_name txt_download_id
-            apple_ocr_first_failure_code ffmpeg_ocr_reason _vce_whisper_finished_at""".split()
+            apple_ocr_first_failure_code _vce_whisper_finished_at""".split()
         )
         state.update(dict.fromkeys(
             """whisper_load_time whisper_infer_time vlm_load_time vlm_infer_time
             apple_ocr_completed_frames apple_ocr_resumed_frames apple_ocr_failed_frames
-            ocr_infer_time ffmpeg_ocr_infer_time""".split(), 0.0
+            ocr_infer_time""".split(), 0.0
         ))
         state.update(
             Any=Any, Dict=Dict, Path=Path, json=json,
@@ -61,12 +61,10 @@ class TextLlmOutputTimingTests(unittest.TestCase):
             VCE_BACKEND_DIAGNOSTICS="backend", VCE_MLX_RUNTIME_DIAGNOSTICS="mlx",
             VCE_RUNTIME_PROFILE_MLX_PARALLEL="parallel", VCE_INFERENCE_BACKEND_LLAMA_CPP="llama",
             _vce_request_diagnostics=lambda kind: {"text_llm": {"device": "fixture", "secret": "not-public"}} if enabled and kind == "backend" else {},
-            _vce_detect_ffmpeg_ocr_backend=lambda *_: ("fixture-disabled",),
             enable_stage_timing=False, runtime_profile="fixture", process_duration=10.0,
             total_request_time=12.0, whisper_backend=None, whisper_device=None,
-            whisper_acceleration=False, enable_apple_ocr=False, enable_ffmpeg_ocr=False,
-            recognition_languages=["ru"], ffmpeg_ocr_available=False, ffmpeg_ocr_interval=0,
-            ffmpeg_ocr_workers=0, ffmpeg_ocr_records=[], ffmpeg_scene_records=[], unassigned_asr=[],
+            whisper_acceleration=False, enable_apple_ocr=False,
+            recognition_languages=["ru"], unassigned_asr=[],
             ram_mode="fixture", stage_warnings=[],
             source_name="fixture.mp4", video_duration=11.0, skip_audio=False, skip_visual=False,
             audio_track_available=False, audio_auto_skipped=False, audio_probe_message=None,

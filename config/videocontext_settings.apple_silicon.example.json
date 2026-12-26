@@ -15,8 +15,6 @@
   "max_scene_duration": 20,
   "media_conversion_timeout": 3600,
   "ffprobe_timeout": 45,
-  "ffmpeg_ocr_timeout": 1800,
-  "tesseract_timeout": 90,
   "binary_probe_timeout": 15,
   "audio_probe_timeout": 20,
   "media_recovery_timeout": 240,
@@ -43,8 +41,6 @@
   "generate_json": true,
   "word_timestamps": true,
   "analysis_mode": "full",
-  "enable_ffmpeg_ocr": false,
-  "ffmpeg_ocr_interval": 5,
   "recognition_languages": [
     "ru",
     "en"

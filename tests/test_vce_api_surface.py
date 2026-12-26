@@ -76,8 +76,6 @@ class TestApiSurface(unittest.TestCase):
         )
         cases = (
             ("ffprobe_timeout", 45, 5, 300, 1, 5),
-            ("ffmpeg_ocr_timeout", 1800, 60, 7200, 9000, 7200),
-            ("tesseract_timeout", 90, 5, 600, "bad", 90),
             ("binary_probe_timeout", 15, 5, 120, 30, 30),
             ("audio_probe_timeout", 20, 5, 300, 20, 20),
             ("media_recovery_timeout", 240, 30, 7200, 240, 240),

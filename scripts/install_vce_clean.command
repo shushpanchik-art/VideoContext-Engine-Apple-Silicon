@@ -51,13 +51,6 @@ echo "Новый проект: $project"
 if [[ "$mode" == clean ]]; then touch "$project/.vce-clean-install"; fi
 brew list --versions python@3.11 >/dev/null || brew install python@3.11
 brew list --versions ffmpeg >/dev/null || brew install ffmpeg
-if [[ "$mode" == update ]]; then
-  read -r -p 'Установить Tesseract и дополнительные языковые данные? [Y/n] ' answer </dev/tty
-  if [[ ! "$answer" =~ ^[Nn]$ ]]; then
-    brew list --versions tesseract >/dev/null || brew install tesseract
-    if brew info --formula tesseract-lang >/dev/null; then brew list --versions tesseract-lang >/dev/null || brew install tesseract-lang; fi
-  fi
-fi
 python="$(brew --prefix python@3.11)/bin/python3.11"
 "$python" -m venv "$project/.venv"
 python="$project/.venv/bin/python"
@@ -69,10 +62,9 @@ else
   cp "$project/config/videocontext_settings.apple_silicon.example.json" "$project/videocontext_settings.json"
 fi
 "$python" "$project/macos/installer.py" overlay "$old" "$project"
-VCE_PROJECT_DIR="$project" bash "$project/scripts/install_vce_recognition_languages_patch.command"
 "$python" -m py_compile "$project/VideoContextEngine_v3.19.py"
 if [[ "$mode" == update ]]; then
-  "$python" -m unittest discover -s "$project/tests" -p test_vce_recognition_languages_patch.py
+  "$python" -m unittest discover -s "$project/tests" -p test_vce_standalone_apple_ocr_only.py
 fi
 VCE_PROJECT_DIR="$project" bash "$project/macos/install_video_context_mac.command" --prepared "$mode"
 trap - EXIT

@@ -64,18 +64,17 @@ class UnattendedBenchmarkTests(unittest.TestCase):
         self.assertEqual(original["visual_user_prompt"], "x" * 101)
         self.assertEqual(adjustments["visual_user_prompt"]["original_characters"], 101)
 
-    def test_preflight_keeps_worker_and_interval_values_within_integer_bounds(self):
+    def test_preflight_keeps_resolution_and_token_values_within_integer_bounds(self):
         props = {key: {} for key in unattended.PARAMS}
-        props["ffmpeg_ocr_workers"] = {"type": "integer", "minimum": 1, "maximum": 8}
-        props["ffmpeg_ocr_interval"] = {"type": "integer", "minimum": 1, "maximum": 6}
-        props["enable_ffmpeg_ocr"] = {"type": "boolean"}
-        current = {"ffmpeg_ocr_workers": 8, "ffmpeg_ocr_interval": 6, "enable_ffmpeg_ocr": "false"}
-        plan, toggle = unattended.make_plan(current, "ffmpeg_ocr_workers", props)
-        for key, maximum in (("ffmpeg_ocr_workers", 8), ("ffmpeg_ocr_interval", 6)):
+        props["vlm_resolution"] = {"type": "integer", "minimum": 128, "maximum": 1280}
+        props["vlm_max_tokens_scene"] = {"type": "integer", "minimum": 16, "maximum": 512}
+        current = {"vlm_resolution": 1280, "vlm_max_tokens_scene": 512}
+        plan = unattended.make_plan(current, props)
+        for key, minimum, maximum in (("vlm_resolution", 128, 1280), ("vlm_max_tokens_scene", 16, 512)):
             values = [fields[key] for _, fields in plan if key in fields]
             self.assertEqual(len(set(values)), 5)
-            self.assertTrue(all(type(value) is int and 1 <= value <= maximum for value in values))
-        self.assertEqual(plan[-1][1], {toggle: True})
+            self.assertTrue(all(type(value) is int and minimum <= value <= maximum for value in values))
+        self.assertTrue(all(not any("ffmpeg_ocr" in key for key in fields) for _, fields in plan))
 
     def test_only_an_actual_terminal_analysis_counts(self):
         progress_id = {"job_id": "job/fixture", "status": "running"}
@@ -103,15 +102,15 @@ class UnattendedBenchmarkTests(unittest.TestCase):
             video.write_bytes(b"synthetic")
             out = root / "runs"
             argv = ["benchmark", "--video", str(video), "--project", str(project), "--results-dir", str(out)]
-            props = {key: {"type": "integer"} for key in ("ffmpeg_ocr_workers", "ffmpeg_ocr_interval")}
+            props = {key: {"type": "integer"} for key in ("vlm_resolution", "keyframes_per_scene")}
             props.update({"generate_summary": {"default": True}, "skip_audio": {"default": True}})
             base = {"generate_summary": False, "skip_audio": True, "skip_visual": True}
-            plan = [("baseline", {}), ("next", {"ffmpeg_ocr_interval": 4}), ("last", {"ffmpeg_ocr_interval": 5})]
+            plan = [("baseline", {}), ("next", {"keyframes_per_scene": 4}), ("last", {"keyframes_per_scene": 5})]
             with (
                 patch.object(sys, "argv", argv), patch.object(Path, "home", return_value=root),
                 patch.object(unattended, "http_json", return_value=base),
                 patch.object(unattended, "openapi_fields", return_value=props),
-                patch.object(unattended, "make_plan", return_value=(plan, "enable_ffmpeg_ocr")),
+                patch.object(unattended, "make_plan", return_value=plan),
                 patch.object(unattended, "post_form", side_effect=[analysis_fixture(), TimeoutError("fixture timeout")]) as post,
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
             ):
@@ -149,13 +148,12 @@ class FullBenchmarkTests(unittest.TestCase):
 
     def test_stage_evidence_is_checked_independently(self):
         fields = {"skip_audio": False, "skip_visual": False, "text_llm_enabled": True,
-                  "enable_apple_ocr": True, "enable_ffmpeg_ocr": True, "generate_summary": True}
+                  "enable_apple_ocr": True, "generate_summary": True}
         self.assertIsNone(full.required_stage_problem(analysis_fixture(), fields))
         for stage, patch_payload, expected in (
             ("ASR", lambda data: data["meta"]["timings"].pop("whisper"), "ASR"),
             ("VLM fallback", lambda data: data["meta"].update(params={"run_vlm": False}), "VLM"),
             ("Apple OCR", lambda data: data["meta"]["timings"]["apple_ocr"].update(inference_time=0), "Apple OCR"),
-            ("FFmpeg warning", lambda data: data["meta"]["timings"]["ffmpeg_ocr"].update(message="one frame failed"), "FFmpeg OCR"),
             ("summary", lambda data: data["meta"].update(global_summary=""), "Сводка"),
             ("non-text summary", lambda data: data["meta"].update(global_summary=42), "Сводка"),
         ):
@@ -163,6 +161,12 @@ class FullBenchmarkTests(unittest.TestCase):
                 fixture = analysis_fixture()
                 patch_payload(fixture)
                 self.assertIn(expected, full.required_stage_problem(fixture, fields))
+        # Historical responses can still be audited with their original explicit request.
+        historic_fields = {**fields, "enable_ffmpeg_ocr": True}
+        historical = analysis_fixture()
+        self.assertIsNone(full.required_stage_problem(historical, historic_fields))
+        historical["meta"]["timings"]["ffmpeg_ocr"]["message"] = "one frame failed"
+        self.assertIn("FFmpeg OCR", full.required_stage_problem(historical, historic_fields))
 
 
 class ObserverLogSelectionTests(unittest.TestCase):

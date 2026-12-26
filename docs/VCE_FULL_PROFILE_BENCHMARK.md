@@ -14,7 +14,7 @@ bash scripts/run_vce_full_profile_benchmark.command --video "$HOME/Downloads/vid
 
 ## Порядок прогонов
 
-1. **Baseline (`baseline_mps_sequential`):** Qwen3-VL-8B 4-bit, Whisper large, полный режим, `scene_threshold=0.15`, `min_scene_duration=1.5`, `max_scene_duration=20`, один кадр/сцену, Apple Vision OCR, аудио-признаки, word timestamps и Qwen3.5 post-processing. FFmpeg/Tesseract OCR включается только при подтверждённой поддержке в текущем локальном API; интервал 5 секунд, три CPU workers.
+1. **Baseline (`baseline_mps_sequential`):** Qwen3-VL-8B 4-bit, Whisper large, полный режим, `scene_threshold=0.15`, `min_scene_duration=1.5`, `max_scene_duration=20`, один кадр/сцену, Apple Vision OCR, аудио-признаки, word timestamps и Qwen3.5 post-processing. Дополнительный OCR удалён; исторические результаты FFmpeg/Tesseract сохраняют исходное значение и не считаются текущей конфигурацией.
 2. **Адаптивные keyframes:** включается чекбокс и задаётся верхний предел 2 кадра, иначе feature при baseline `keyframes_per_scene=1` не имел бы пространства для изменения.
 3. **OCR cache:** включается кэш Apple Vision OCR.
 4. **MLX Whisper:** запрашивается профиль `mlx_parallel`. Раннер сохраняет устройство и backend из фактического ответа.
@@ -28,7 +28,7 @@ bash scripts/run_vce_full_profile_benchmark.command --video "$HOME/Downloads/vid
 Скрипт читает `/openapi.json` и `GET /api/v1/ui-settings`, отправляет локальный видеофайл через multipart API, опрашивает progress endpoint и собирает:
 
 - общее wall time и VCE `process_time`;
-- scene detection, загрузку/инференс Whisper и VLM, Apple Vision OCR, FFmpeg/Tesseract OCR, Qwen3.5 post-processing;
+- scene detection, загрузку/инференс Whisper и VLM, Apple Vision OCR, Qwen3.5 post-processing (исторические отчёты могут содержать FFmpeg/Tesseract OCR);
 - перекрытие Whisper и VLM из телеметрии движка, keyframe prefetch worker/wait;
 - PID дерева процесса VCE, `%CPU`, RSS и memory pressure;
 - доступные GPU power/residency samples через `powermetrics`.

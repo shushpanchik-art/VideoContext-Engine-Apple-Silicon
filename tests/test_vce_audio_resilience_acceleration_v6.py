@@ -1,3 +1,4 @@
+"""Historical audio-resilience overlay including mocked legacy OCR task; not current runtime."""
 from __future__ import annotations
 
 import ast

@@ -81,6 +81,8 @@ class OverlayProvenanceTests(unittest.TestCase):
                  "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
         self.archive(self.old / self.OVERLAY, "-old-language")
         shutil.copyfile(self.old / self.OVERLAY, self.old / BUNDLE)
+        (self.project / BUNDLE).parent.mkdir(parents=True)
+        shutil.copyfile(self.old / self.OVERLAY, self.project / BUNDLE)
         self.carry = runpy.run_path(str(ROOT / "macos/installer.py"))["carry_overlay"]
         self.env = patch.dict(os.environ)
         self.env.start()
@@ -119,26 +121,31 @@ class OverlayProvenanceTests(unittest.TestCase):
                 self.carry(self.old, self.project)
         else:
             self.carry(self.old, self.project)
-        self.assertEqual((self.project / self.OVERLAY).read_bytes(), source.read_bytes())
+        self.assertFalse((self.project / self.OVERLAY).exists())
+        self.assertEqual((self.project / BUNDLE).read_bytes(), source.read_bytes())
         self.assertEqual({name: (self.old / name).read_bytes() for name in tracked}, before)
 
-    def test_carries_same_archive_without_rewriting_old_bytes(self):
+    def test_stocks_archive_no_reapply_without_rewriting_old_bytes(self):
         self.old_generated_files("base-old-language")
         self.recipe(self.project / self.STOP_RECIPE, "-old-stop")
         self.assert_carry(self.old / self.OVERLAY)
 
-    def test_validates_with_old_archive_and_stages_the_explicit_new_archive(self):
+    def test_explicit_new_and_custom_archive_requires_separate_migration(self):
         self.old_generated_files("base-old-language")
-        self.recipe(self.project / self.STOP_RECIPE, "-old-stop")
         next_overlay = self.root / "new.tar.gz"
         self.archive(next_overlay, "-new-language")
+        before = (self.old / self.OVERLAY).read_bytes()
         os.environ["VCE_LANGUAGE_BUNDLE"] = str(next_overlay)
-        # Exercise old generated engine/UI independently of the tracked bundle difference.
-        self.git("restore", "--", BUNDLE)
-        self.assert_carry(next_overlay)
-        # A previous installer may also have rewritten the tracked bundle with the old overlay.
-        shutil.copyfile(self.old / self.OVERLAY, self.old / BUNDLE)
-        self.assert_carry(next_overlay)
+        with self.assertRaisesRegex(ValueError, "отдельного"):
+            self.carry(self.old, self.project)
+        os.environ.pop("VCE_LANGUAGE_BUNDLE")
+        shutil.copyfile(next_overlay, self.old / self.OVERLAY)
+        custom = (self.old / self.OVERLAY).read_bytes()
+        self.assertNotEqual(before, custom)
+        with self.assertRaisesRegex(ValueError, "отдельного"):
+            self.carry(self.old, self.project)
+        self.assertEqual((self.old / self.OVERLAY).read_bytes(), custom)
+        self.assertFalse((self.project / self.OVERLAY).exists())
 
     def test_validates_against_the_historical_stop_recipe_not_the_candidate(self):
         self.old_generated_files("base-old-language-old-stop")
@@ -183,7 +190,7 @@ class InstallerTests(unittest.TestCase):
                      "patches/patch_vce_stop_and_mps.py", "config/videocontext_settings.apple_silicon.example.json",
                      "macos/install_video_context_mac.command", "scripts/install_vce_clean.command",
                      "scripts/install_video_context_engine.command", "scripts/install_vce_recognition_languages_patch.command",
-                     "tests/test_vce_recognition_languages_patch.py", "macos/installer.py"):
+                     "tests/test_vce_standalone_apple_ocr_only.py", "config/videocontext_settings.local-example.json", "macos/installer.py"):
             if name == "macos/installer.py" and not (ROOT / name).exists():
                 continue  # The same test can be run against the pre-fix installer.
             (self.src / name).parent.mkdir(parents=True, exist_ok=True)
@@ -415,22 +422,10 @@ time.sleep(60)
     def test_wrong_ui(self): self.check_fault("wrong-ui")
 
     def check_success(self, clean):
-        # A previously explicitly supplied overlay survives an update with no new CLI override.
-        with tarfile.open(self.old / BUNDLE) as tar:
-            member = tar.getmember("patch_vce_recognition_languages.py")
-            payload = tar.extractfile(member).read()
-        marker = "<!-- synthetic local language overlay -->"
-        before, entry = payload.rsplit(b'if __name__ == "__main__":', 1)
-        payload = before + f"""
-bundled_ui = patch_ui
-def patch_ui(text):
-    result = bundled_ui(text)
-    marker = {marker!r}
-    return result if marker in result else result + marker
-""".encode() + b'if __name__ == "__main__":' + entry
-        member.size = len(payload)
-        with tarfile.open(self.old / ".vce-language-overlay.tar.gz", "w:gz") as tar:
-            tar.addfile(member, io.BytesIO(payload))
+        # A prior stock overlay is retained in the old project but no longer applied.
+        old_overlay = self.old / ".vce-language-overlay.tar.gz"
+        shutil.copyfile(self.old / BUNDLE, old_overlay)
+        old_overlay_sha = sha(old_overlay)
         selected = self.git("-C", self.src, "rev-parse", "HEAD")
         if not clean:
             self.env["ADVANCE_FIXTURE_MAIN"] = "1"
@@ -443,21 +438,17 @@ def patch_ui(text):
         prefix = subprocess.check_output([project / ".venv/bin/python", "-c", "import sys; print(sys.prefix)"], text=True)
         self.assertEqual(Path(prefix.strip()), project / ".venv")
         self.assertEqual((project / "videocontext_settings.json").read_text(), self.settings)
-        for path in (BUNDLE, ".vce-language-overlay.tar.gz",
+        for path in (BUNDLE,
                      "macos/" + APP + "/Contents/Resources/VideoContextStatusBar.swift",
                      "macos/" + APP + "/Contents/Resources/start_server.command",
                      "patches/patch_vce_stop_and_mps.py"):
             self.assertEqual(sha(project / path), sha(self.old / path), path)
-        self.assertIn(marker, (project / UI).read_text())
+        self.assertFalse((project / ".vce-language-overlay.tar.gz").exists())
+        self.assertEqual(sha(old_overlay), old_overlay_sha)
         # Build an independent expected result from the immutable fixture inputs.
-        with tarfile.open(self.src / BUNDLE) as tar:
-            lang = {}
-            exec(tar.extractfile("patch_vce_recognition_languages.py").read(), lang)
         stop = runpy.run_path(str(self.src / "patches/patch_vce_stop_and_mps.py"))
         for name, transform in ((ENGINE, "patch_engine"), (UI, "patch_ui")):
-            content = lang[transform]((self.src / name).read_text())
-            if name == UI:
-                content += marker
+            content = (self.src / name).read_text()
             self.assertEqual(sha(project / name), hashlib.sha256(stop[transform](content).encode()).hexdigest())
         if not clean:
             self.assertEqual(self.git("-C", project, "rev-parse", "HEAD"), selected)

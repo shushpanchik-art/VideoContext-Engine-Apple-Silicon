@@ -1,3 +1,4 @@
+"""Historical optimization overlay on synthetic legacy engine/UI/settings, not current defaults."""
 import ast
 import importlib.util
 import json

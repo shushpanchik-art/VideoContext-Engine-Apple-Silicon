@@ -115,31 +115,48 @@ class VCECompareRunsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "должен быть строкой"):
                 COMPARE.load_profiles(path)
 
-    def test_cpu_ocr_and_text_postprocessing_settings_are_passed_per_run(self):
+    def test_apple_ocr_and_text_postprocessing_settings_are_passed_per_run(self):
         base = {
-            "ffmpeg_ocr_workers": 2,
+            "enable_apple_ocr": True,
             "text_llm_enabled": True,
             "text_llm_model": "mlx-community/Qwen3.5-9B-MLX-4bit",
             "text_llm_max_tokens": 4096,
         }
         form = COMPARE.effective_settings(base, {
-            "ffmpeg_ocr_workers": 4,
+            "enable_apple_ocr": False,
             "text_llm_enabled": False,
             "text_llm_max_tokens": 2048,
         })
-        self.assertEqual(form["ffmpeg_ocr_workers"], "4")
+        self.assertEqual(form["enable_apple_ocr"], "false")
         self.assertEqual(form["text_llm_enabled"], "false")
         self.assertEqual(form["text_llm_max_tokens"], "2048")
-        self.assertEqual(base["ffmpeg_ocr_workers"], 2)
+        self.assertTrue(base["enable_apple_ocr"])
         self.assertTrue(base["text_llm_enabled"])
 
     def test_form_booleans_are_lowercase_and_overrides_are_per_run(self):
-        base = {"enable_ffmpeg_ocr": False, "ffmpeg_ocr_interval": 5}
-        form = COMPARE.effective_settings(base, {"enable_ffmpeg_ocr": True, "ffmpeg_ocr_interval": 2})
-        self.assertEqual(form["enable_ffmpeg_ocr"], "true")
-        self.assertEqual(form["ffmpeg_ocr_interval"], "2")
-        self.assertFalse(base["enable_ffmpeg_ocr"])
+        base = {"enable_apple_ocr": False, "keyframes_per_scene": 5}
+        form = COMPARE.effective_settings(base, {"enable_apple_ocr": True, "keyframes_per_scene": 2})
+        self.assertEqual(form["enable_apple_ocr"], "true")
+        self.assertEqual(form["keyframes_per_scene"], "2")
+        self.assertFalse(base["enable_apple_ocr"])
 
+
+    def test_retired_profile_false_is_inert_and_true_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            legacy = {"enable_ffmpeg_ocr": False, "ffmpeg_ocr_workers": 4, "ffmpeg_ocr_interval": 2}
+            path.write_text(json.dumps({"profiles": [{"name": "legacy", "settings": legacy}]}), encoding="utf-8")
+            saved = path.read_bytes()
+            profile, = COMPARE.load_profiles(path)
+            form = COMPARE.effective_settings({"enable_apple_ocr": False}, profile["settings"])
+            self.assertFalse(set(legacy) & set(form))
+            self.assertEqual(form["enable_apple_ocr"], "false")
+            self.assertEqual(path.read_bytes(), saved)
+            path.write_text(json.dumps({"profiles": [{"name": "legacy", "settings": {**legacy, "enable_ffmpeg_ocr": True}}]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "OCR удалён"):
+                COMPARE.load_profiles(path)
+            with self.assertRaisesRegex(ValueError, "OCR удалён"):
+                COMPARE.effective_settings({}, {"enable_ffmpeg_ocr": True})
 
     def test_report_includes_structured_analysis_and_stage_timings(self):
         payload = {

@@ -217,7 +217,7 @@ exec /bin/mv "$@"''')
         self.assertIn("модели", readme.lower())
         self.assertIn("не включены", readme.lower())
         self.assertIn("Скачать", readme)
-        self.assertIn("Tesseract", doc)
+        self.assertIn("Дополнительный OCR через Tesseract удалён", doc)
 
     def test_example_config_includes_recognition_languages(self):
         config = json.loads((ROOT / "config" / "videocontext_settings.apple_silicon.example.json").read_text(encoding="utf-8"))

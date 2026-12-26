@@ -26,7 +26,7 @@ FIELDS = {
     "analysis_mode", "vlm_model", "whisper_model", "vlm_resolution",
     "scene_threshold", "min_scene_duration", "max_scene_duration",
     "keyframes_per_scene", "vlm_max_tokens_scene", "vlm_max_tokens_summary",
-    "enable_apple_ocr", "enable_ffmpeg_ocr", "ffmpeg_ocr_interval", "ffmpeg_ocr_workers",
+    "enable_apple_ocr",
     "whisper_acceleration", "enable_audio_features", "generate_summary",
     "generate_txt", "generate_json", "word_timestamps", "visual_user_prompt",
     "summary_user_prompt", "text_llm_enabled", "text_llm_model", "text_llm_max_tokens",
@@ -86,7 +86,12 @@ def load_profiles(path):
             raise ValueError(f"Повторяется имя профиля: {name}")
         if not isinstance(overrides, dict):
             raise ValueError(f"settings профиля {name!r} должен быть объектом.")
-        unknown = sorted(set(overrides) - FIELDS)
+        if "enable_ffmpeg_ocr" in overrides:
+            value = str(overrides["enable_ffmpeg_ocr"]).strip().lower()
+            if value in TRUE_VALUES:
+                raise ValueError("Дополнительный OCR удалён. Для новых анализов выберите Apple Vision.")
+        known = FIELDS | {"ffmpeg_ocr_workers", "ffmpeg_ocr_interval", "ffmpeg_ocr_timeout", "tesseract_timeout"} | ({"enable_ffmpeg_ocr"} if str(overrides.get("enable_ffmpeg_ocr")).strip().lower() in FALSE_VALUES or overrides.get("enable_ffmpeg_ocr") is None else set())
+        unknown = sorted(set(overrides) - known)
         if unknown:
             raise ValueError(f"Неизвестные настройки профиля {name!r}: {', '.join(unknown)}")
         for field in PROMPT_LIMITS:
@@ -125,6 +130,8 @@ def get_server_settings(base_url, timeout):
 
 
 def effective_settings(base, overrides):
+    if str(overrides.get("enable_ffmpeg_ocr", base.get("enable_ffmpeg_ocr"))).strip().lower() in TRUE_VALUES:
+        raise ValueError("Дополнительный OCR удалён. Для новых анализов выберите Apple Vision.")
     # Validate only prompts explicitly authored in this profile. Saved prompts can
     # be longer than the analyze endpoint's Form limits, so do not resend them:
     # omitting these fields makes FastAPI use the engine's persisted defaults.

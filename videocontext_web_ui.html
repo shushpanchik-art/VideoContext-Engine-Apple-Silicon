@@ -57,7 +57,6 @@ button#stop:disabled { color:#4b4217 !important; }
 <section class="panel" id="settings-panel">
     <div class="topline"><div><strong>Параметры анализа</strong><div class="hint">Значения сохраняются в videocontext_settings.json и применяются к следующим запускам из этого интерфейса.</div></div><span class="pill" id="settings-pill">Загрузка…</span></div>
     <div class="settings-grid">
-      <!-- VCE_ANALYSIS_PROFILES_FFMPEG_OCR_V1 -->
       <label class="setting">Сценарий анализа
         <select id="cfg-analysis-mode">
           <option value="full">Полный анализ — Whisper + OCR + Qwen3-VL</option>
@@ -97,8 +96,6 @@ button#stop:disabled { color:#4b4217 !important; }
       <label class="setting">Макс. длительность сцены (с)<input id="cfg-max-scene-duration" type="number" min="5" max="300" step="1" value="20"></label>
       <label class="setting">Лимит конвертации FFmpeg (сек)<input id="cfg-media-conversion-timeout" type="number" min="60" max="7200" step="60" value="3600"><span class="hint">Если файл слишком большой для выбранного лимита, анализ завершится с сообщением об ошибке. Максимум — 2 часа.</span></label>
       <label class="setting">Лимит проверки видео ffprobe (сек)<input id="cfg-ffprobe-timeout" type="number" min="5" max="300" step="5" value="45"></label>
-      <label class="setting">Лимит OCR через FFmpeg (сек)<input id="cfg-ffmpeg-ocr-timeout" type="number" min="60" max="7200" step="60" value="1800"></label>
-      <label class="setting">Лимит Tesseract на кадр (сек)<input id="cfg-tesseract-timeout" type="number" min="5" max="600" step="5" value="90"></label>
       <label class="setting">Лимит проверки инструментов (сек)<input id="cfg-binary-probe-timeout" type="number" min="5" max="120" step="5" value="15"></label>
       <label class="setting">Лимит проверки аудио (сек)<input id="cfg-audio-probe-timeout" type="number" min="5" max="300" step="5" value="20"></label>
       <label class="setting">Лимит восстановления видео (сек)<input id="cfg-media-recovery-timeout" type="number" min="30" max="7200" step="30" value="240"></label>
@@ -145,18 +142,8 @@ button#stop:disabled { color:#4b4217 !important; }
   <label class="setting" style="grid-column:1 / -1">Язык описаний и итогового конспекта
     <select id="cfg-report-language" aria-describedby="recognition-languages-hint"></select>
   </label>
-  <span class="hint" id="recognition-languages-hint" style="grid-column:1 / -1">Выбранные языки используются для OCR при наличии установленных языковых данных. Whisper определяет язык речи автоматически.</span>
+  <span class="hint" id="recognition-languages-hint" style="grid-column:1 / -1">Выбранные языки используются для OCR при наличии поддержки Apple Vision. Whisper определяет язык речи автоматически.</span>
 </div>
-      <label><input id="cfg-ffmpeg-ocr" type="checkbox"> Дополнительный OCR через FFmpeg/Tesseract (экспериментально)</label>
-      <label class="setting">Интервал FFmpeg OCR (сек)
-        <input id="cfg-ffmpeg-ocr-interval" type="number" min="1" max="60" step="1" value="5">
-        <span class="hint">Распознаётся один кадр за интервал. Чем меньше значение, тем дольше обработка.</span>
-      </label>
-      <label class="setting">Параллельные CPU-воркеры Tesseract
-        <input id="cfg-ffmpeg-ocr-workers" type="number" min="1" max="8" step="1" value="2">
-        <span class="hint">2 обычно достаточно; больше воркеров ускоряют OCR, но увеличивают нагрузку на CPU и память.</span>
-      </label>
-      <div id="ffmpeg-ocr-status" class="hint" role="status">Проверка поддержки OCR в FFmpeg…</div>
       <label><input id="cfg-whisper-acceleration" type="checkbox" checked> Ускорение Whisper (MPS)</label>
       <label><input id="cfg-audio-features" type="checkbox" checked> Аудиопризнаки по сценам</label>
       <label><input id="cfg-summary" type="checkbox" checked> Глобальный конспект</label>
@@ -257,17 +244,12 @@ button#stop:disabled { color:#4b4217 !important; }
     max_scene_duration: Number(document.getElementById('cfg-max-scene-duration').value),
     media_conversion_timeout: Number(document.getElementById('cfg-media-conversion-timeout').value),
     ffprobe_timeout: Number(document.getElementById('cfg-ffprobe-timeout').value),
-    ffmpeg_ocr_timeout: Number(document.getElementById('cfg-ffmpeg-ocr-timeout').value),
-    tesseract_timeout: Number(document.getElementById('cfg-tesseract-timeout').value),
     binary_probe_timeout: Number(document.getElementById('cfg-binary-probe-timeout').value),
     audio_probe_timeout: Number(document.getElementById('cfg-audio-probe-timeout').value),
     media_recovery_timeout: Number(document.getElementById('cfg-media-recovery-timeout').value),
     keyframes_per_scene: Number(document.getElementById('cfg-keyframes').value),
     vlm_max_tokens_scene: Number(document.getElementById('cfg-scene-tokens').value),
     vlm_max_tokens_summary: Number(document.getElementById('cfg-summary-tokens').value),
-    enable_ffmpeg_ocr: document.getElementById('cfg-ffmpeg-ocr').checked,
-    ffmpeg_ocr_interval: Number(document.getElementById('cfg-ffmpeg-ocr-interval').value),
-    ffmpeg_ocr_workers: Number(document.getElementById('cfg-ffmpeg-ocr-workers').value),
     enable_apple_ocr: document.getElementById('cfg-apple-ocr').checked,
     whisper_acceleration: document.getElementById('cfg-whisper-acceleration').checked,
     enable_audio_features: document.getElementById('cfg-audio-features').checked,
@@ -285,14 +267,12 @@ button#stop:disabled { color:#4b4217 !important; }
       'cfg-analysis-mode':'analysis_mode',
       'cfg-inference-backend':'inference_backend',
       'cfg-llama-vlm-context':'llama_cpp_vlm_context','cfg-ram-mode':'ram_mode',
-      'cfg-ffmpeg-ocr-interval':'ffmpeg_ocr_interval',
-      'cfg-ffmpeg-ocr-workers':'ffmpeg_ocr_workers',
       'cfg-vlm-model':'vlm_model','cfg-whisper-model':'whisper_model','cfg-runtime-profile':'runtime_profile','cfg-vlm-resolution':'vlm_resolution',
       'cfg-scene-threshold':'scene_threshold','cfg-min-scene-duration':'min_scene_duration',
       'cfg-max-scene-duration':'max_scene_duration','cfg-keyframes':'keyframes_per_scene',
       'cfg-media-conversion-timeout':'media_conversion_timeout',
-      'cfg-ffprobe-timeout':'ffprobe_timeout','cfg-ffmpeg-ocr-timeout':'ffmpeg_ocr_timeout',
-      'cfg-tesseract-timeout':'tesseract_timeout','cfg-binary-probe-timeout':'binary_probe_timeout',
+      'cfg-ffprobe-timeout':'ffprobe_timeout',
+      'cfg-binary-probe-timeout':'binary_probe_timeout',
       'cfg-audio-probe-timeout':'audio_probe_timeout','cfg-media-recovery-timeout':'media_recovery_timeout',
       'cfg-scene-tokens':'vlm_max_tokens_scene','cfg-summary-tokens':'vlm_max_tokens_summary',
       'cfg-text-llm-model':'text_llm_model','cfg-text-llm-max-tokens':'text_llm_max_tokens'
@@ -302,7 +282,7 @@ button#stop:disabled { color:#4b4217 !important; }
       'cfg-stage-timing':'enable_stage_timing',
       'cfg-adaptive-keyframes':'enable_adaptive_keyframes',
       'cfg-ocr-cache':'enable_ocr_cache',
-      'cfg-fast-scene-detection':'enable_fast_scene_detection','cfg-ffmpeg-ocr':'enable_ffmpeg_ocr','cfg-apple-ocr':'enable_apple_ocr','cfg-whisper-acceleration':'whisper_acceleration',
+      'cfg-fast-scene-detection':'enable_fast_scene_detection','cfg-apple-ocr':'enable_apple_ocr','cfg-whisper-acceleration':'whisper_acceleration',
       'cfg-audio-features':'enable_audio_features','cfg-summary':'generate_summary','cfg-txt':'generate_txt',
       'cfg-json':'generate_json','cfg-word-timestamps':'word_timestamps','cfg-text-llm-enabled':'text_llm_enabled'};
     for (const [id,key] of Object.entries(checks)) if (s[key] !== undefined) document.getElementById(id).checked = Boolean(s[key]);
@@ -323,7 +303,6 @@ button#stop:disabled { color:#4b4217 !important; }
       const available = [];
       if (item.whisper) available.push('ASR');
       if (item.vision) available.push('Vision');
-      if (item.tesseract) available.push('Tesseract');
       meta.textContent = available.length ? '· ' + available.join(' / ') : '· нет локального распознавателя';
       meta.title = 'Доступность установленных backend: ' + (available.join(', ') || 'нет');
     });
@@ -342,12 +321,7 @@ button#stop:disabled { color:#4b4217 !important; }
       fillSettings(body);
       settingsReady = true;
       settingsPill.textContent = 'Сохранённые настройки';
-      const ffmpegStatus = document.getElementById('ffmpeg-ocr-status');
-      if (ffmpegStatus) {
-        ffmpegStatus.textContent = body.ffmpeg_ocr_available
-          ? `FFmpeg/Tesseract доступен: ${body.ffmpeg_ocr_reason || 'готов к работе'}. Apple Vision остаётся основным OCR.`
-          : `FFmpeg OCR недоступен: ${body.ffmpeg_ocr_reason || 'проверь FFmpeg и Tesseract'}`;
-      }
+      if (body.retired_ocr_notice) settingsStatus.textContent = body.retired_ocr_notice;
     } catch (err) { settingsPill.textContent = 'Ошибка'; settingsPill.className = 'pill bad'; settingsStatus.textContent = `Не удалось загрузить: ${err.message}`; }
     finally {
       saveSettingsButton.disabled = !settingsReady;
@@ -666,9 +640,6 @@ button#stop:disabled { color:#4b4217 !important; }
         }
         if (cfg.analysis_mode !== 'ocr_only' && actual?.audio_auto_skipped === true) {
           partialReasons.push('аудиораспознавание пропущено');
-        }
-        if (cfg.enable_ffmpeg_ocr && data.meta?.timings?.ffmpeg_ocr?.available === false) {
-          partialReasons.push('FFmpeg/Tesseract OCR недоступен');
         }
         const notes = [...partialReasons];
         if (saved.length) notes.push(`Сохранено: ${saved.join(', ')}${data.output_directory ? ' · ' + data.output_directory : ''}`);

@@ -34,9 +34,14 @@ def output(*args):
 def carry_overlay(old, project):
     explicit = os.environ.get("VCE_LANGUAGE_BUNDLE")
     old_overlay = old / OVERLAY
-    new_overlay = Path(explicit) if explicit else old_overlay
-    if explicit or new_overlay.is_file():
-        shutil.copyfile(new_overlay, project / OVERLAY)
+    # Do not install retired language overlays into the integrated Apple Vision-only source.
+    # A custom overlay may contain unrelated work; keep the original and require explicit migration.
+    if explicit:
+        raise ValueError("VCE_LANGUAGE_BUNDLE больше не применяется. Сохраните пользовательский патч для отдельного переноса.")
+    if old_overlay.is_file():
+        stock = project / BUNDLE
+        if not stock.is_file() or old_overlay.read_bytes() != stock.read_bytes():
+            raise ValueError(f"Пользовательский языковой патч {old_overlay} требует отдельного переноса. Старый проект не изменён.")
     if not (old / ".git").exists():
         return
     git = ["git", "-C", old]
