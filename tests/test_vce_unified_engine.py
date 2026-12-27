@@ -79,7 +79,6 @@ def scene_detectors(capture):
     return definitions(
         "TimestampVideoReader",
         "detect_scenes",
-        "_vce_detect_scenes_fast",
         cv2=cv2, Path=Path,
         np=SimpleNamespace(isfinite=math.isfinite),
         compute_hsv_histogram=lambda _: object(),
@@ -120,7 +119,7 @@ class UnifiedEngineTests(unittest.TestCase):
 
         ns = definitions(
             "lifespan", asynccontextmanager=asynccontextmanager, FastAPI=object,
-            VCE_VERIFY_INSTALL=True, VCE_EMBEDDED_LOCAL=True, WHISPER_CACHE={},
+            VCE_VERIFY_INSTALL=True, VCE_EMBEDDED_LOCAL=True,
             _vce_cleanup_stale_temp_artifacts=unexpected, load_whisper_model=unexpected,
             setting=lambda *_: "ram+", gc=SimpleNamespace(collect=lambda: None),
             get_vlm_engine=lambda: SimpleNamespace(load_model=unexpected, unload_model=lambda: None),
@@ -129,9 +128,30 @@ class UnifiedEngineTests(unittest.TestCase):
 
         async def verify():
             async with ns["lifespan"](object()):
-                self.assertEqual(ns["WHISPER_CACHE"], {})
+                self.assertNotIn("WHISPER_CACHE", ns)
 
         asyncio.run(verify())
+
+    def test_ordinary_startup_never_preloads_legacy_ram_plus(self):
+        events = []
+        def unexpected(*_args, **_kwargs):
+            self.fail("ordinary startup must not preload weights")
+        ns = definitions(
+            "lifespan", asynccontextmanager=asynccontextmanager, FastAPI=object,
+            VCE_VERIFY_INSTALL=False, VCE_EMBEDDED_LOCAL=True, Path=Path,
+            _vce_cleanup_stale_temp_artifacts=lambda **_: events.append("temp_cleanup"),
+            load_whisper_model=unexpected, setting=lambda *_: "ram+",
+            gc=SimpleNamespace(collect=lambda: events.append("gc")),
+            get_vlm_engine=lambda: SimpleNamespace(load_model=unexpected,
+                                                   unload_model=lambda: events.append("unload")),
+            release_accelerator_memory=lambda _: events.append("release"),
+        )
+        async def verify():
+            async with ns["lifespan"](object()):
+                self.assertEqual(events, ["temp_cleanup"])
+                self.assertNotIn("WHISPER_CACHE", ns)
+        asyncio.run(verify())
+        self.assertEqual(events, ["temp_cleanup", "unload", "release", "gc"])
 
     def test_both_detectors_close_adjacent_intervals_and_include_tail(self):
         expected = [
@@ -139,7 +159,7 @@ class UnifiedEngineTests(unittest.TestCase):
             {"start": 2.0, "end": 4.0},
             {"start": 4.0, "end": 4.8},
         ]
-        for name in ("detect_scenes", "_vce_detect_scenes_fast"):
+        for name in ("detect_scenes",):
             with self.subTest(detector=name):
                 capture = Capture(25.0, (i / 25.0 for i in range(120)), end=4.8)
                 result = scene_detectors(capture)[name]("synthetic", 0.15, 1.5, 2.0)
@@ -153,7 +173,7 @@ class UnifiedEngineTests(unittest.TestCase):
             (float("nan"), (0.0,), 0.04, 0.04),
             (float("nan"), (0.0, 0.2), None, 0.4),
         ):
-            for name in ("detect_scenes", "_vce_detect_scenes_fast"):
+            for name in ("detect_scenes",):
                 with self.subTest(detector=name, fps=fps, pts=pts):
                     capture = Capture(fps, pts, end=known_end)
                     result = scene_detectors(capture)[name]("synthetic", 0.15, 1.5, 20)
@@ -169,7 +189,7 @@ class UnifiedEngineTests(unittest.TestCase):
             (25.0, (0.0, 0.04, 0.04), "non_monotonic_pts"),
             (25.0, (0.0, 0.08, 0.04), "non_monotonic_pts"),
         ):
-            for name in ("detect_scenes", "_vce_detect_scenes_fast"):
+            for name in ("detect_scenes",):
                 with self.subTest(detector=name, fps=fps, pts=pts):
                     capture = Capture(fps, pts)
                     with self.assertRaises(VideoTimelineError) as caught:

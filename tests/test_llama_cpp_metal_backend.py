@@ -62,11 +62,12 @@ class LlamaCppMetalBackendTests(unittest.TestCase):
         self.assertIn('id="cfg-inference-backend"', self.ui)
         self.assertIn("inference_backend: document.getElementById('cfg-inference-backend').value", self.ui)
 
-    def test_ram_mode_is_a_saved_request_setting(self):
-        self.assertIn('"ram_mode": "ram-"', self.runtime)
-        self.assertIn('ram_mode: str = Form(str(setting("ram_mode", "ram-"))', self.runtime)
+    def test_ram_mode_no_longer_configures_requests(self):
+        self.assertNotIn('"ram_mode": "ram-"', self.runtime)
+        self.assertNotIn('ram_mode: str = Form(', self.runtime)
+        self.assertNotIn('WHISPER_CACHE', self.runtime)
         self.assertNotIn('RAM_MODE = os.getenv(', self.runtime)
-        self.assertIn("ram_mode: document.getElementById('cfg-ram-mode').value", self.ui)
+        self.assertNotIn("cfg-ram-mode", self.ui)
 
     def test_metal_is_required_without_silent_cpu_fallback(self):
         self.assertIn("llama_supports_gpu_offload", self.runtime)

@@ -70,6 +70,36 @@ class VCECompareRunsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "random_switch"):
                 COMPARE.load_profiles(path)
 
+    def test_retired_memory_base_ignored_without_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old-settings.json"
+            raw = b'{"ram_mode":"ram+","ramplus_retention_policy":"old","whisper_model":"large"}'
+            path.write_bytes(raw)
+            base = COMPARE.read_object(path)
+            form = COMPARE.effective_settings(base, {})
+            self.assertNotIn("ram_mode", form)
+            self.assertNotIn("ramplus_retention_policy", form)
+            self.assertEqual(form["whisper_model"], "large")
+            self.assertEqual(base, json.loads(raw))
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(form, COMPARE.effective_settings({"whisper_model": "large"}, {}))
+
+    def test_explicit_retired_memory_ab_profiles_rejected_before_upload(self):
+        for key, value in (("ram_mode", "ram+"), ("ram_mode", "ram-"),
+                           ("ramplus_retention_policy", None)):
+            with self.subTest(key=key, value=value), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "profiles.json"
+                raw = json.dumps({"profiles": [
+                    {"name":"baseline","settings":{}},
+                    {"name":"legacy-memory","settings":{key:value}}
+                ]}).encode()
+                path.write_bytes(raw)
+                with self.assertRaisesRegex(ValueError, "режима памяти удалены.*legacy-memory.*" + key):
+                    COMPARE.load_profiles(path)
+                with self.assertRaisesRegex(ValueError, "режима памяти удалены.*" + key):
+                    COMPARE.effective_settings({}, {key:value})
+                self.assertEqual(path.read_bytes(), raw)
+
     def test_mode_fields_match_web_ui_without_mutating_base_settings(self):
         base = {"analysis_mode": "full", "whisper_model": "large", "generate_txt": True}
         form = COMPARE.effective_settings(base, {"analysis_mode": "ocr_only"})

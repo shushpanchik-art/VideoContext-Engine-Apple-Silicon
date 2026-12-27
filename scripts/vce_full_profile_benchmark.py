@@ -225,7 +225,9 @@ def build_base_fields(properties: dict[str, Any], active: dict[str, Any], memory
         raise ValueError("Дополнительный OCR удалён. Для новых анализов выберите Apple Vision.")
     fields: dict[str, Any] = {}
     for name, definition in properties.items():
-        if name in FORM_EXCLUDE or name in PROMPT_FIELDS:
+        if name in FORM_EXCLUDE or name in PROMPT_FIELDS or name in {
+            "enable_adaptive_keyframes", "enable_fast_scene_detection",
+        }:
             continue
         if name in active:
             fields[name] = active[name]
@@ -263,10 +265,8 @@ def build_base_fields(properties: dict[str, Any], active: dict[str, Any], memory
         "word_timestamps": True,
         "text_llm_enabled": True,
         "enable_stage_timing": True,
-        "enable_adaptive_keyframes": False,
         "enable_ocr_cache": False,
         "runtime_profile": BASELINE_PROFILE,
-        "enable_fast_scene_detection": False,
         "response_format": "json",
     }
     for key, value in overrides.items():
@@ -281,10 +281,8 @@ def build_plan(base_fields: dict[str, Any], properties: dict[str, Any], include_
     if baseline_only:
         return plan
     experiments = [
-        ("adaptive_keyframes", "Адаптивные кадры (предел 2 кадра)", {"enable_adaptive_keyframes": True, "keyframes_per_scene": 2}),
         ("ocr_cache", "Кэш Apple Vision OCR", {"enable_ocr_cache": True}),
         ("mlx_parallel", "Параллельный профиль MLX Whisper", {"runtime_profile": PARALLEL_PROFILE}),
-        ("fast_scene_detection", "Быстрая детекция сцен (1 кадр/с)", {"enable_fast_scene_detection": True}),
     ]
     for key, label, values in experiments:
         absent = [name for name in values if name not in properties]
@@ -293,11 +291,8 @@ def build_plan(base_fields: dict[str, Any], properties: dict[str, Any], include_
         plan.append((key, label, values))
     if include_combined:
         combined = {
-            "enable_adaptive_keyframes": True,
             "enable_ocr_cache": True,
             "runtime_profile": PARALLEL_PROFILE,
-            "enable_fast_scene_detection": True,
-            "keyframes_per_scene": 2,
         }
         absent = [name for name in combined if name not in properties]
         if absent:
@@ -832,7 +827,7 @@ def make_markdown(run_id: str, manifest: dict[str, Any], results: list[dict[str,
         "- `enable_stage_timing` включён во всех прогонах как измерительный инструмент; сам по себе он не ускоряет распознавание.",
         "- `baseline_mps_sequential` использует PyTorch Whisper с выбором MPS/CPU. `mlx_parallel` меняет схему исполнения; фактический профиль и устройство фиксируются в ответе.",
         "- WER/CER не рассчитываются без размеченного эталонного текста. Число слов и сцен — только coverage proxies, не оценка точности.",
-        "- Эксперименты one-factor-at-a-time: адаптивные кадры с верхним пределом 2; OCR cache; профиль MLX Whisper; fast scene detection (1 fps); в конце combined all-on.",
+        "- Эксперименты one-factor-at-a-time: OCR cache; профиль MLX Whisper; в конце combined all-on.",
         "- VCE может возвращать частичный результат и предупреждения; изучите `errors.log`, `server_log_delta.log`, `response.json` каждого профиля.",
         "", "## Файлы", "", "- `run_summary.csv` — сводная таблица.", "- `stage_comparison.csv` — этапы, секунды, CPU/GPU class и backend evidence.", "- `device_monitoring.csv` — CPU/RSS и системная GPU телеметрия.", "- `errors.csv` — ошибки/предупреждения по каждому прогону.", "- Подпапки каждого прогона содержат полный JSON ответ и приватную телеметрию.", ""]
     return "\n".join(lines)
