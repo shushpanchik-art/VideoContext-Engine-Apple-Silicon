@@ -37,11 +37,20 @@ class RetiredVisualModes(unittest.TestCase):
         for key in RETIRED | {"cfg-fast-scene-detection", "cfg-adaptive-keyframes"}:
             self.assertNotIn(key, ui)
         self.assertIn("cfg-keyframes",ui)
+        # Cross-removal: keep the ordinary sampler, not the deleted OCR-S selection path.
+        caller_source = ast.unparse(caller)
+        self.assertNotIn("ocr_s.select_video", caller_source)
+        self.assertNotIn("unified.select(", caller_source)
+        self.assertNotIn("selection_key", caller_source)
+        self.assertNotIn("ocr-s", caller_source)
+        self.assertIn("sample_keyframes_for_scene", caller_source)
+        self.assertFalse(ENGINE.with_name("vce_core").joinpath("ocr_s.py").exists())
 
     def test_old_true_false_keys_inert_and_ordinary_save_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/"settings.json"
             start={"enable_fast_scene_detection":True, "enable_adaptive_keyframes":True,
+                    "ram_mode":"ram+", "ramplus_retention_policy":"old",
                     "scene_threshold":.172, "keyframes_per_scene":1, "unrelated":"keep"}
             raw=json.dumps(start); path.write_text(raw)
             names={'_vce_without_retired_visual_settings',"load_user_settings","save_ui_settings"}
@@ -53,7 +62,9 @@ class RetiredVisualModes(unittest.TestCase):
             self.assertEqual(env["load_user_settings"](),{"scene_threshold":.172,"keyframes_per_scene":1,"unrelated":"keep"})
             self.assertEqual(path.read_text(),raw)
             result=asyncio.run(env["save_ui_settings"]({"enable_fast_scene_detection":True,
-                                       "enable_adaptive_keyframes":False,"keyframes_per_scene":3}))
+                                       "enable_adaptive_keyframes":False,
+                                       "ram_mode":"ram+", "ramplus_retention_policy":"old",
+                                       "keyframes_per_scene":3}))
             self.assertTrue(result["ok"])
             self.assertEqual(json.loads(path.read_text()),{"scene_threshold":.172,"keyframes_per_scene":3,"unrelated":"keep"})
             self.assertEqual(env["USER_SETTINGS"],json.loads(path.read_text()))
