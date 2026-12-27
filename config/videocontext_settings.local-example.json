@@ -29,10 +29,8 @@
   "text_llm_max_tokens": 4096,
   "analysis_mode": "full",
   "enable_stage_timing": true,
-  "enable_adaptive_keyframes": true,
   "enable_ocr_cache": true,
   "enable_mlx_whisper": true,
-  "enable_fast_scene_detection": true,
   "recognition_languages": [
     "ru",
     "en"

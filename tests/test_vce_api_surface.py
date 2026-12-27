@@ -141,10 +141,12 @@ async def analyze_video(whisper_acceleration: bool):
         self.assertIn("data.json_filename && data.json_download_id", self.ui)
         self.assertIn("/api/v1/output-file/", self.ui)
 
-    def test_fast_scene_mode_is_documented_as_a_supported_tradeoff(self):
+    def test_retired_scene_modes_are_not_exposed(self):
         self.assertNotIn("Экспериментальная ускоренная детекция сцен", self.source)
         self.assertNotIn("Экспериментальные оптимизации", self.ui)
-        self.assertIn("возможно пропустить короткие переходы", self.ui)
+        self.assertNotIn("возможно пропустить короткие переходы", self.ui)
+        self.assertNotIn("cfg-adaptive-keyframes", self.ui)
+        self.assertNotIn("cfg-fast-scene-detection", self.ui)
 
 
 if __name__ == "__main__":

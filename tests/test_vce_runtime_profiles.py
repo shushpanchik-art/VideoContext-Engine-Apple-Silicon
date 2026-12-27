@@ -103,8 +103,8 @@ class TestRuntimeProfiles(unittest.TestCase):
     def test_optional_form_defaults_are_loaded_from_settings(self):
         for key in (
             "analysis_mode",
-            "enable_stage_timing", "enable_adaptive_keyframes", "enable_ocr_cache",
-            "runtime_profile", "enable_fast_scene_detection",
+            "enable_stage_timing", "enable_ocr_cache",
+            "runtime_profile",
         ):
             self.assertIn(f'setting("{key}",', self.source)
         self.assertNotIn('setting("ram_mode",', self.source)

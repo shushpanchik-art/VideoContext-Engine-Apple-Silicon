@@ -73,8 +73,8 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
             "enable_apple_ocr", "enable_ffmpeg_ocr",
             "whisper_acceleration", "enable_audio_features", "generate_summary", "generate_txt",
             "generate_json", "word_timestamps", "text_llm_enabled", "enable_stage_timing",
-            "enable_adaptive_keyframes", "enable_ocr_cache", "runtime_profile",
-            "enable_fast_scene_detection", "response_format", "text_llm_max_tokens", "job_id",
+            "enable_ocr_cache", "runtime_profile",
+            "response_format", "text_llm_max_tokens", "job_id",
         }
         properties = {key: {} for key in keys}
         active = {"ffmpeg_ocr_available": True}
@@ -87,6 +87,10 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
         self.assertNotIn("ffmpeg_ocr_workers", fields)
         self.assertNotIn("ffmpeg_ocr_interval", fields)
         self.assertTrue(fields["enable_stage_timing"])
+        for retired in ("enable_adaptive_keyframes", "enable_fast_scene_detection"):
+            old_fields, _ = BENCH.build_base_fields({**properties, retired: {"default": True}},
+                                                    {**active, retired: True}, 32 * 1024**3)
+            self.assertNotIn(retired, old_fields)
         self.assertFalse(fields["generate_txt"])
         self.assertFalse(fields["generate_json"])
 
@@ -103,7 +107,7 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
 
     def test_baseline_does_not_validate_experiment_controls(self):
         self.assertEqual([row[0] for row in BENCH.build_plan({}, {}, baseline_only=True)], ["baseline"])
-        with self.assertRaisesRegex(RuntimeError, "enable_adaptive_keyframes"):
+        with self.assertRaisesRegex(RuntimeError, "enable_ocr_cache"):
             BENCH.build_plan({}, {})
 
     def test_upload_worker_reports_failure_before_opening_connection(self):
@@ -131,18 +135,16 @@ class VCEFullProfileBenchmarkTests(unittest.TestCase):
 
     def test_experiments_are_one_factor_at_a_time_then_combined(self):
         properties = {key: {} for key in (
-            "enable_adaptive_keyframes", "keyframes_per_scene", "enable_ocr_cache",
-            "runtime_profile", "enable_fast_scene_detection",
+            "keyframes_per_scene", "enable_ocr_cache",
+            "runtime_profile",
         )}
         plan = BENCH.build_plan({}, properties)
         self.assertEqual([item[0] for item in plan], [
-            "baseline", "adaptive_keyframes", "ocr_cache", "mlx_parallel",
-            "fast_scene_detection", "all_experiments",
+            "baseline", "ocr_cache", "mlx_parallel", "all_experiments",
         ])
-        self.assertEqual(plan[1][2], {"enable_adaptive_keyframes": True, "keyframes_per_scene": 2})
-        self.assertEqual(plan[2][2], {"enable_ocr_cache": True})
-        self.assertEqual(plan[3][2], {"runtime_profile": "mlx_parallel"})
-        self.assertEqual(plan[4][2], {"enable_fast_scene_detection": True})
+        self.assertEqual(plan[1][2], {"enable_ocr_cache": True})
+        self.assertEqual(plan[2][2], {"runtime_profile": "mlx_parallel"})
+        self.assertEqual(plan[3][2], {"enable_ocr_cache": True, "runtime_profile": "mlx_parallel"})
 
     def test_multipart_content_length_matches_file_and_boundaries(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -79,7 +79,6 @@ def scene_detectors(capture):
     return definitions(
         "TimestampVideoReader",
         "detect_scenes",
-        "_vce_detect_scenes_fast",
         cv2=cv2, Path=Path,
         np=SimpleNamespace(isfinite=math.isfinite),
         compute_hsv_histogram=lambda _: object(),
@@ -160,7 +159,7 @@ class UnifiedEngineTests(unittest.TestCase):
             {"start": 2.0, "end": 4.0},
             {"start": 4.0, "end": 4.8},
         ]
-        for name in ("detect_scenes", "_vce_detect_scenes_fast"):
+        for name in ("detect_scenes",):
             with self.subTest(detector=name):
                 capture = Capture(25.0, (i / 25.0 for i in range(120)), end=4.8)
                 result = scene_detectors(capture)[name]("synthetic", 0.15, 1.5, 2.0)
@@ -174,7 +173,7 @@ class UnifiedEngineTests(unittest.TestCase):
             (float("nan"), (0.0,), 0.04, 0.04),
             (float("nan"), (0.0, 0.2), None, 0.4),
         ):
-            for name in ("detect_scenes", "_vce_detect_scenes_fast"):
+            for name in ("detect_scenes",):
                 with self.subTest(detector=name, fps=fps, pts=pts):
                     capture = Capture(fps, pts, end=known_end)
                     result = scene_detectors(capture)[name]("synthetic", 0.15, 1.5, 20)
@@ -190,7 +189,7 @@ class UnifiedEngineTests(unittest.TestCase):
             (25.0, (0.0, 0.04, 0.04), "non_monotonic_pts"),
             (25.0, (0.0, 0.08, 0.04), "non_monotonic_pts"),
         ):
-            for name in ("detect_scenes", "_vce_detect_scenes_fast"):
+            for name in ("detect_scenes",):
                 with self.subTest(detector=name, fps=fps, pts=pts):
                     capture = Capture(fps, pts)
                     with self.assertRaises(VideoTimelineError) as caught:

@@ -67,6 +67,7 @@ class StandaloneAppleOnly(unittest.TestCase):
             env = {"SETTINGS_FILE":path,"json":json,"Dict":Dict,"Any":Any,
                    "HTTPException":HTTPError,"VCE_INFERENCE_BACKEND_LLAMA_CPP":"llama",
                    "TEXT_LLM_DEFAULT_MODEL":"text"}
+            fn("_vce_without_retired_visual_settings", env)
             save = fn("save_ui_settings", env)
             with self.assertRaises(HTTPError) as cm:
                 asyncio.run(save({"enable_ffmpeg_ocr": True}))
