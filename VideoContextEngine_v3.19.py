@@ -2220,7 +2220,7 @@ def apple_vision_ocr(image: Image.Image, recognition_languages=None) -> str:
             return ""
         rows = ocrmac.OCR(
             image,
-            recognition_level=str(setting("apple_ocr_recognition_level", "accurate")),
+            recognition_level="accurate",
             language_preference=language_preference,
             confidence_threshold=float(setting("apple_ocr_confidence", 0.30)),
             detail=True,
