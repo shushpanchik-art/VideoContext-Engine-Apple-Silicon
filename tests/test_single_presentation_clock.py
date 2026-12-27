@@ -13,7 +13,7 @@ from vce_core.observed_audio import ObservedAudioMap
 from fractions import Fraction
 import struct
 FFMPEG=shutil.which('ffmpeg');FFPROBE=shutil.which('ffprobe')
-NAMES={'compute_hsv_histogram','_vce_video_packet_end','_vce_video_packet_span','_vce_video_timeline','TimestampVideoReader','detect_scenes','resize_keep_aspect','sample_keyframes_for_scene','_vce_detect_scenes_fast','_vce_asr_interval','_vce_asr_alignment','_vce_asr_whole_in_scene','_vce_asr_overlaps_scene','_vce_asr_unassigned_timing','transcript_for_scene','_join_timed_text','_inside_scene','_union_duration','compute_audio_features_for_scene'}
+NAMES={'compute_hsv_histogram','_vce_video_packet_end','_vce_video_packet_span','_vce_video_timeline','TimestampVideoReader','detect_scenes','resize_keep_aspect','sample_keyframes_for_scene','_vce_asr_interval','_vce_asr_alignment','_vce_asr_whole_in_scene','_vce_asr_overlaps_scene','_vce_asr_unassigned_timing','transcript_for_scene','_join_timed_text','_inside_scene','_union_duration','compute_audio_features_for_scene'}
 def run(*args):
     return subprocess.check_output([FFMPEG,'-nostdin','-v','error',*map(str,args)],stderr=subprocess.PIPE)
 def ast_helpers():
@@ -63,8 +63,6 @@ class SourceTimeline(unittest.TestCase):
         sc=self.env['detect_scenes'](str(proxy),1.,.5,100.,source_presentation=mapping,source_index_out=indices,decoder_anchor_out=anchors,presentation_witness_out=witness)
         self.assertEqual(indices,[]) # no original-pixel identity claimed for proxy
         self.assertEqual(len(witness),1)
-        fast=self.env['_vce_detect_scenes_fast'](str(proxy),1.,.5,100.,source_presentation=mapping,source_index_out=[])
-        self.assertEqual(sc,fast)
         reader=self.env['TimestampVideoReader'](str(proxy),source_presentation=mapping,decoder_anchor=anchors[0],presentation_witness=witness[0])
         try:
             frames=self.env['sample_keyframes_for_scene'](reader,sc[0],64,1)
@@ -210,7 +208,7 @@ class Provenance(unittest.TestCase):
         model=[n for n in calls if any(isinstance(a,ast.Attribute) and a.attr=='transcribe' for a in n.args)]
         self.assertEqual(len(model),1)
         self.assertTrue(any(isinstance(a,ast.Call) and isinstance(a.func,ast.Name) and a.func.id=='str' and isinstance(a.args[0],ast.Name) and a.args[0].id=='audio_wav' for a in model[0].args))
-        for name in ('detect_scenes','_vce_detect_scenes_fast','sample_keyframes_for_scene'):
+        for name in ('detect_scenes','sample_keyframes_for_scene'):
             self.assertNotIn('CAP_PROP_POS_MSEC',ast.unparse(defs[name]));self.assertNotIn('CAP_PROP_FPS',ast.unparse(defs[name]))
         self.assertNotIn('CAP_PROP_POS_FRAMES',ast.unparse(caller))
         self.assertIn('source_presentation=source_presentation',ast.unparse(caller))

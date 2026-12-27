@@ -562,12 +562,18 @@ if VCE_EMBEDDED_LOCAL:
 else:
     SETTINGS_FILE = Path(__file__).with_name("videocontext_settings.json")
 
+def _vce_without_retired_visual_settings(values):
+    # Historical client keys are ignored; no executable mode remains.
+    return {key: value for key, value in values.items()
+            if key not in {"enable_fast_scene_detection", "enable_adaptive_keyframes"}}
+
+
 def load_user_settings() -> Dict[str, Any]:
     try:
         loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError("settings root must be a JSON object")
-        return loaded
+        return _vce_without_retired_visual_settings(loaded)
     except FileNotFoundError:
         print(f"⚠️ Settings file not found: {SETTINGS_FILE}; using built-in defaults")
         return {}
@@ -1788,7 +1794,7 @@ class TimestampVideoReader:
 
 
 def detect_scenes(video_path: str, threshold: float, min_duration: float,
-                  max_duration: float, histogram_max_side=None, on_frame=None, source_index_out=None,
+                  max_duration: float, on_frame=None, source_index_out=None,
                   source_presentation=None, decoder_anchor_out=None, presentation_witness_out=None) -> List[Dict[str, float]]:
     reader = TimestampVideoReader(video_path, source_presentation=source_presentation, calibrating=True)
     if not reader.isOpened():
@@ -1848,8 +1854,6 @@ def detect_scenes(video_path: str, threshold: float, min_duration: float,
             if curr_sec + 1e-7 < next_sample:
                 continue
             next_sample = curr_sec + 1.0
-            if histogram_max_side is not None and max(frame.shape[:2]) > histogram_max_side:
-                frame = resize_keep_aspect(frame, histogram_max_side)
             hist = compute_hsv_histogram(frame)
             change = last_hist is not None and (1.0 - cv2.compareHist(last_hist, hist, cv2.HISTCMP_CORREL)) > threshold
             if ((change and curr_sec - start_sec >= min_duration)
@@ -2439,7 +2443,6 @@ def _vce_start_bounded_keyframe_prefetch(
     base_res: int,
     max_frames: int,
     queue_size: int = 1,
-    max_frames_by_scene=None,
     source_presentation=None, decoder_anchor=None, presentation_witness=None, exact_index=None,
 ):
     """Prepare upcoming scene keyframes in a bounded queue on a single CPU worker."""
@@ -2470,9 +2473,7 @@ def _vce_start_bounded_keyframe_prefetch(
                 try:
                     if capture is None or not capture.isOpened():
                         raise RuntimeError("Prefetch VideoCapture could not open the temporary video")
-                    scene_max_frames = max_frames
-                    if max_frames_by_scene is not None and scene_index < len(max_frames_by_scene):
-                        scene_max_frames = max(1, min(5, int(max_frames_by_scene[scene_index])))
+                    scene_max_frames = max(1, min(5, int(max_frames)))
                     keyframes = sample_keyframes_for_scene(
                         capture,
                         scene,
@@ -3814,7 +3815,6 @@ async def get_ui_settings():
         "analysis_mode": "full", "recognition_languages": _vce_legacy_apple_languages(persisted.get("apple_ocr_languages", ["ru-RU", "en-US"])),
         "ram_mode": "ram-",
         "enable_stage_timing": False,
-        "enable_adaptive_keyframes": False,
         "enable_ocr_cache": False,
         "runtime_profile": VCE_RUNTIME_PROFILE_BASELINE,
         "inference_backend": VCE_INFERENCE_BACKEND_MLX,
@@ -3829,7 +3829,6 @@ async def get_ui_settings():
         "llama_cpp_text_llm_model": DEFAULT_TEXT_LLM_MODEL_GGUF,
         "llama_cpp_text_context": 32768,
         "enable_mlx_whisper": False,  # legacy API compatibility; runtime_profile is authoritative
-        "enable_fast_scene_detection": False,
         "vlm_model": "mlx-community/Qwen3-VL-8B-Instruct-4bit",
         "whisper_model": "large", "vlm_resolution": 1280,
         "scene_threshold": 0.15, "min_scene_duration": 1.5,
@@ -3892,15 +3891,16 @@ async def save_ui_settings(payload: Dict[str, Any]):
     }
     bool_keys = {
         "enable_apple_ocr", "whisper_acceleration", "enable_audio_features",
-        "enable_stage_timing", "enable_adaptive_keyframes", "enable_ocr_cache",
-        "enable_mlx_whisper", "enable_fast_scene_detection",
+        "enable_stage_timing", "enable_ocr_cache",
+        "enable_mlx_whisper",
         "generate_summary", "generate_txt", "generate_json", "word_timestamps",
         "text_llm_enabled",
     }
     # vlm_model is always an MLX model selector; GGUF identifiers belong only in llama_cpp_* keys.
     allowed_vlm = {"mlx-community/Qwen3-VL-8B-Instruct-4bit", "mlx-community/Qwen3-VL-4B-Instruct-4bit"}
     allowed_whisper = {"tiny", "base", "small", "medium", "large"}
-    merged = dict(current)
+    merged = _vce_without_retired_visual_settings(current)
+    payload = _vce_without_retired_visual_settings(payload)
     applied_keys = []
     for key, value in payload.items():
         if key == "enable_ffmpeg_ocr":
@@ -4331,15 +4331,6 @@ def _vce_transcribe_audio(audio_path, model_name, model, use_mlx, *args, **kwarg
     )
 
 
-def _vce_adaptive_keyframe_limit(scene, configured_max):
-    """Treat keyframes_per_scene as a ceiling and lower it for short scenes."""
-    try:
-        duration = max(0.0, float(scene.get("end", 0.0)) - float(scene.get("start", 0.0)))
-        limit = max(1, min(5, int(configured_max)))
-    except (TypeError, ValueError, AttributeError):
-        return max(1, min(5, int(configured_max or 1)))
-    recommended = 1 if duration <= 6.0 else (2 if duration <= 14.0 else limit)
-    return max(1, min(limit, recommended))
 
 
 def _vce_cached_apple_vision_ocr(image, recognition_languages=None):
@@ -4360,10 +4351,6 @@ def _vce_cached_apple_vision_ocr(image, recognition_languages=None):
     return result
 
 
-def _vce_detect_scenes_fast(video_path, threshold, min_duration, max_duration, **timeline):
-    """Same verified presentation decoder, smaller visual histogram only."""
-    return detect_scenes(video_path, threshold, min_duration, max_duration,
-                         histogram_max_side=480, **timeline)
 
 @app.post("/api/v1/server/shutdown", include_in_schema=False)
 async def _vce_shutdown_server(request: Request):
@@ -4980,15 +4967,9 @@ async def analyze_video(
     text_llm_max_tokens: int = Form(int(setting("text_llm_max_tokens", TEXT_LLM_DEFAULT_MAX_TOKENS)), ge=1024, le=8192),
     analysis_mode: str = Form(str(setting("analysis_mode", "full")), description="full | whisper_ocr | ocr_only"),
     enable_stage_timing: bool = Form(bool(setting("enable_stage_timing", False)), description="Добавлять подробные тайминги этапов в JSON-ответ"),
-    enable_adaptive_keyframes: bool = Form(
-        bool(setting("enable_adaptive_keyframes", False)), description="Адаптивно уменьшать число кадров на коротких сценах"
-    ),
     enable_ocr_cache: bool = Form(bool(setting("enable_ocr_cache", False)), description="Кэшировать OCR для повторяющихся кадров"),
     runtime_profile: str = Form(str(setting("runtime_profile", "")), description="baseline_mps_sequential | mlx_parallel"),
     enable_mlx_whisper: Optional[bool] = Form(None, description="Устаревший API-флаг; если передан, должен совпадать с runtime_profile"),
-    enable_fast_scene_detection: bool = Form(
-        bool(setting("enable_fast_scene_detection", False)), description="Ускоренная детекция сцен с выборкой 1 кадр/сек; может пропустить короткие переходы"
-    ),
     enable_ffmpeg_ocr: Optional[bool] = Form(None, deprecated=True, description="Устаревший флаг: дополнительный OCR удалён; true не поддерживается."),
 ):
     if enable_ffmpeg_ocr is True:
@@ -5257,7 +5238,7 @@ async def analyze_video(
             scenes_raw = []
         else:
             scenes_raw = await asyncio.to_thread(
-                _vce_detect_scenes_fast if enable_fast_scene_detection else detect_scenes,
+                detect_scenes,
                 temp_path, threshold=scene_threshold, min_duration=min_scene_duration,
                 max_duration=max_scene_duration, source_presentation=source_presentation,
                 decoder_anchor_out=anchors, presentation_witness_out=witnesses,
@@ -5451,7 +5432,7 @@ async def analyze_video(
                             reader = _vce_open_presentation_reader()
                             try:
                                 for scene_index, item in enumerate(scenes_raw):
-                                    limit = _vce_adaptive_keyframe_limit(item, keyframes_per_scene) if enable_adaptive_keyframes else keyframes_per_scene
+                                    limit = keyframes_per_scene
                                     yield scene_index, sample_keyframes_for_scene(reader, item, base_res=vlm_resolution, max_frames=limit)
                             finally:
                                 reader.release()
@@ -5476,9 +5457,6 @@ async def analyze_video(
                         scenes_raw,
                         base_res=vlm_resolution,
                         max_frames=keyframes_per_scene,
-                        max_frames_by_scene=[
-                            _vce_adaptive_keyframe_limit(s, keyframes_per_scene) if enable_adaptive_keyframes else keyframes_per_scene for s in scenes_raw
-                        ],
                         queue_size=1, source_presentation=source_presentation,
                         decoder_anchor=decoder_anchor, presentation_witness=presentation_witness, exact_index=exact_index,
                     )
@@ -5523,7 +5501,7 @@ async def analyze_video(
                     visual_memory_recovery = {}
 
                     if run_vlm or enable_apple_ocr:
-                        effective_keyframes = _vce_adaptive_keyframe_limit(scene, keyframes_per_scene) if enable_adaptive_keyframes else keyframes_per_scene
+                        effective_keyframes = keyframes_per_scene
                         if _vce_frame_prefetch_queue is not None:
                             _vce_pf_wait_started = time.perf_counter()
                             _vce_pf_scene_index, _vce_pf_keyframes, _vce_pf_error = await _vce_wait_for_prefetch(

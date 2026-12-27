@@ -110,9 +110,7 @@ button#stop:disabled { color:#4b4217 !important; }
     <div class="setting-checks">
           <strong id="vce-optimization-title" style="grid-column:1 / -1">Дополнительные параметры анализа (выключены по умолчанию)</strong>
     <label><input id="cfg-stage-timing" type="checkbox"> Подробные тайминги этапов в JSON</label>
-    <label><input id="cfg-adaptive-keyframes" type="checkbox"> Адаптивное число кадров на сцену (настройка количества кадров — верхний предел)</label>
     <label><input id="cfg-ocr-cache" type="checkbox"> Кэш OCR Apple Vision для повторяющихся кадров</label>
-    <label><input id="cfg-fast-scene-detection" type="checkbox"> Быстрая детекция сцен — выборка 1 кадр/сек, возможно пропустить короткие переходы</label>
     <!-- VCE_OPTIMIZATION_PRIORITY_CHECKBOXES_V1 -->
   <div id="vce-server-controls" style="grid-column:1 / -1; display:flex; gap:8px; align-items:center; flex-wrap:wrap">
     <button type="button" id="vce-stop-server">Остановить сервер VCE</button>
@@ -228,11 +226,9 @@ button#stop:disabled { color:#4b4217 !important; }
 
   const readSettings = () => ({
     enable_stage_timing: document.getElementById('cfg-stage-timing').checked,
-    enable_adaptive_keyframes: document.getElementById('cfg-adaptive-keyframes').checked,
     enable_ocr_cache: document.getElementById('cfg-ocr-cache').checked,
     runtime_profile: document.getElementById('cfg-runtime-profile').value,
     ram_mode: document.getElementById('cfg-ram-mode').value,
-    enable_fast_scene_detection: document.getElementById('cfg-fast-scene-detection').checked,
     analysis_mode: document.getElementById('cfg-analysis-mode').value,
     inference_backend: document.getElementById('cfg-inference-backend').value,
     llama_cpp_vlm_context: Number(document.getElementById('cfg-llama-vlm-context').value),
@@ -280,9 +276,8 @@ button#stop:disabled { color:#4b4217 !important; }
     for (const [id,key] of Object.entries(fields)) if (s[key] !== undefined) document.getElementById(id).value = s[key];
     const checks = {
       'cfg-stage-timing':'enable_stage_timing',
-      'cfg-adaptive-keyframes':'enable_adaptive_keyframes',
       'cfg-ocr-cache':'enable_ocr_cache',
-      'cfg-fast-scene-detection':'enable_fast_scene_detection','cfg-apple-ocr':'enable_apple_ocr','cfg-whisper-acceleration':'whisper_acceleration',
+      'cfg-apple-ocr':'enable_apple_ocr','cfg-whisper-acceleration':'whisper_acceleration',
       'cfg-audio-features':'enable_audio_features','cfg-summary':'generate_summary','cfg-txt':'generate_txt',
       'cfg-json':'generate_json','cfg-word-timestamps':'word_timestamps','cfg-text-llm-enabled':'text_llm_enabled'};
     for (const [id,key] of Object.entries(checks)) if (s[key] !== undefined) document.getElementById(id).checked = Boolean(s[key]);

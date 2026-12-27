@@ -27,7 +27,8 @@ def route(tmp, config_path=None):
               VCE_RUNTIME_PROFILE_MLX_PARALLEL="mlx_parallel", DEFAULT_VLM_MODEL_GGUF="vlm.gguf",
               DEFAULT_MMPROJ_GGUF="mmproj.gguf", DEFAULT_TEXT_LLM_MODEL_GGUF="text.gguf",
               _vce_normalize_recognition_languages=lambda values: values, USER_SETTINGS={})
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SOURCE), "exec"), ns)
+    helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_vce_without_retired_visual_settings")
+    exec(compile(ast.Module(body=[helper, fn], type_ignores=[]), str(SOURCE), "exec"), ns)
     return ns[fn.name]
 
 
