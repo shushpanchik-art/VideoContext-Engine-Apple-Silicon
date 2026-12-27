@@ -37,12 +37,7 @@ DEPENDENCY INSTALLATION (copy and paste):
 - VLM token limits are configurable; defaults are 1024 and 2048.
 - `safe_json_parse` attempts bounded recovery for scene and summary JSON.
 - If JSON parsing fails, plain text is reduced to the `description` or `summary` value.
-- RAM behavior is controlled by saved settings:
-    - `ram_mode = "ram+"` preloads and caches models.
-        * Preloads the VLM and Whisper model.
-        * Keeps models cached in memory.
-    - `ram_mode = "ram-"` loads and unloads models for each request.
-        * Loads and unloads Whisper and VLM for each request.
+- Whisper and VLM are loaded on demand and released after processing.
 - The machine-readable API schema is available at `/openapi.json` for diagnostic tools.
 """
 
@@ -502,16 +497,6 @@ def resolve_whisper_device(
     return "cpu"
 
 
-def _vce_whisper_cache_key(
-    model_name: str,
-    runtime_profile: Optional[str] = None,
-    acceleration_enabled: bool = True,
-) -> str:
-    profile = _vce_normalize_runtime_profile(runtime_profile)
-    device = resolve_whisper_device(acceleration_enabled, profile)
-    return f"{profile}|{device}|{str(model_name).strip()}"
-
-
 def _vce_device_type_name(value: Any) -> str:
     """Normalize torch.device and indexed strings (e.g. mps / mps:0) to device type."""
     device_type = getattr(value, "type", value)
@@ -567,7 +552,8 @@ def load_user_settings() -> Dict[str, Any]:
         loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError("settings root must be a JSON object")
-        return loaded
+        return {key: value for key, value in loaded.items()
+                if key not in {"ram_mode", "ramplus_retention_policy"}}
     except FileNotFoundError:
         print(f"⚠️ Settings file not found: {SETTINGS_FILE}; using built-in defaults")
         return {}
@@ -611,7 +597,6 @@ def _vce_validate_legacy_mlx_whisper_flag(
             "enable_mlx_whisper больше не выбирает профиль; передайте согласованный runtime_profile.",
         )
 
-WHISPER_CACHE: Dict[str, Any] = {}
 
 # --- CONFIGURATION GLOBALE ---
 
@@ -3442,7 +3427,7 @@ def generate_text_report(
         f"Duration: {duration:.2f}s | Processing: {process_time:.2f}s",
         f"Settings: resolution={params['resolution']}px | threshold={params['threshold']} "
         f"| Min={params['min_duration']}s | Max={params['max_duration']}s "
-        f"| Keyframes/scene={params['keyframes_per_scene']} | ram_mode={params['ram_mode']}",
+        f"| Keyframes/scene={params['keyframes_per_scene']}",
         "",
     ]
 
@@ -3615,47 +3600,16 @@ def _vce_cleanup_stale_temp_artifacts(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global vlm_engine, WHISPER_CACHE
+    global vlm_engine
     if not VCE_VERIFY_INSTALL:
         _vce_cleanup_stale_temp_artifacts(project_root=Path.cwd() if VCE_EMBEDDED_LOCAL else None)
     vlm_engine = get_vlm_engine()
-
-    if not VCE_VERIFY_INSTALL and str(setting("ram_mode", "ram-")).lower() == "ram+":
-        startup_runtime_profile = _vce_normalize_runtime_profile()
-        print(f"🚀 RAM+ mode: preloading models; profile={startup_runtime_profile}...")
-        if startup_runtime_profile == VCE_RUNTIME_PROFILE_MLX_PARALLEL:
-            try:
-                vlm_engine.load_model(_vce_selected_vlm_model())
-            except Exception as e:
-                print(f"⚠️ Could not preload the default VLM: {e}")
-        else:
-            print("[VCE execution] baseline_mps_sequential: пропускаем preload VLM, чтобы не держать MLX/Metal модель в памяти до завершения Whisper/MPS.")
-        try:
-            t0 = time.time()
-            startup_whisper_model = str(setting("whisper_model", DEFAULT_WHISPER_MODEL))
-            startup_whisper_acceleration = bool(setting("whisper_acceleration", True))
-            startup_cache_key = _vce_whisper_cache_key(
-                startup_whisper_model,
-                startup_runtime_profile,
-                startup_whisper_acceleration,
-            )
-            WHISPER_CACHE[startup_cache_key] = load_whisper_model(
-                startup_whisper_model,
-                acceleration_enabled=startup_whisper_acceleration,
-                runtime_profile=startup_runtime_profile,
-            )
-            print(f"✅ Whisper '{DEFAULT_WHISPER_MODEL}' preloaded ({time.time() - t0:.2f}s)")
-        except Exception as e:
-            print(f"⚠️ Could not preload Whisper '{DEFAULT_WHISPER_MODEL}': {e}")
 
     yield
 
     if vlm_engine:
         vlm_engine.unload_model()
         release_accelerator_memory('after VLM unload')
-    for k, m in list(WHISPER_CACHE.items()):
-        del WHISPER_CACHE[k]
-    WHISPER_CACHE.clear()
     gc.collect()
 
 
@@ -3812,7 +3766,6 @@ async def get_ui_settings():
         raise HTTPException(500, f"Не удалось прочитать настройки: {exc}")
     defaults = {
         "analysis_mode": "full", "recognition_languages": _vce_legacy_apple_languages(persisted.get("apple_ocr_languages", ["ru-RU", "en-US"])),
-        "ram_mode": "ram-",
         "enable_stage_timing": False,
         "enable_adaptive_keyframes": False,
         "enable_ocr_cache": False,
@@ -3900,7 +3853,9 @@ async def save_ui_settings(payload: Dict[str, Any]):
     # vlm_model is always an MLX model selector; GGUF identifiers belong only in llama_cpp_* keys.
     allowed_vlm = {"mlx-community/Qwen3-VL-8B-Instruct-4bit", "mlx-community/Qwen3-VL-4B-Instruct-4bit"}
     allowed_whisper = {"tiny", "base", "small", "medium", "large"}
-    merged = dict(current)
+    retired = {"ram_mode", "ramplus_retention_policy"}
+    merged = {key: value for key, value in current.items() if key not in retired}
+    payload = {key: value for key, value in payload.items() if key not in retired}
     applied_keys = []
     for key, value in payload.items():
         if key == "enable_ffmpeg_ocr":
@@ -3923,9 +3878,6 @@ async def save_ui_settings(payload: Dict[str, Any]):
                 raise HTTPException(422, "Недопустимый профиль выполнения")
             if value not in VCE_RUNTIME_PROFILES:
                 raise HTTPException(422, "Недопустимый профиль выполнения")
-        elif key == "ram_mode":
-            if not isinstance(value, str) or value not in {"ram-", "ram+"}:
-                raise HTTPException(422, "Недопустимый профиль памяти")
         elif key == "inference_backend":
             if not isinstance(value, str) or value not in {VCE_INFERENCE_BACKEND_MLX, VCE_INFERENCE_BACKEND_LLAMA_CPP}:
                 raise HTTPException(422, "Недопустимый inference backend")
@@ -4911,7 +4863,6 @@ async def analyze_video(
         le=65536,
         description="Контекст llama.cpp для VLM в токенах",
     ),
-    ram_mode: str = Form(str(setting("ram_mode", "ram-")), description="ram- освобождает модели после этапа; ram+ сохраняет кэш"),
 
     whisper_acceleration: bool = Form(
         bool(setting("whisper_acceleration", True)),
@@ -5016,9 +4967,6 @@ async def analyze_video(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     analysis_mode = (analysis_mode or "full").strip().lower()
-    ram_mode = str(ram_mode or "ram-").strip().lower()
-    if ram_mode not in {"ram-", "ram+"}:
-        raise HTTPException(422, "Недопустимый профиль памяти")
     if analysis_mode not in {"full", "whisper_ocr", "ocr_only"}:
         raise HTTPException(422, "Недопустимый сценарий анализа")
     if analysis_mode in {"whisper_ocr", "ocr_only"}:
@@ -5312,9 +5260,6 @@ async def analyze_video(
                     nonlocal whisper_load_time, whisper_infer_time, audio_timeline
                     nonlocal _vce_whisper_started_at, _vce_whisper_finished_at
                     _vce_whisper_started_at = time.perf_counter()
-                    cache_key = _vce_whisper_cache_key(
-                        target_whisper, runtime_profile, whisper_acceleration
-                    )
                     if runtime_profile == VCE_RUNTIME_PROFILE_MLX_PARALLEL:
                         stage_label = "MLX Whisper/CPU: распознаём речь параллельно с MLX/Metal VLM"
                     else:
@@ -5328,30 +5273,14 @@ async def analyze_video(
                             f"[VCE Whisper] backend={whisper_backend} device={whisper_device} "
                             f"profile={runtime_profile}; starting ASR."
                         )
-                        if ram_mode == "ram+":
-                            if cache_key in WHISPER_CACHE:
-                                w_model = WHISPER_CACHE[cache_key]
-                                whisper_load_time = 0.0
-                                print(f"Whisper '{target_whisper}' reused from {runtime_profile} cache.")
-                            else:
-                                t0 = time.time()
-                                w_model = await asyncio.to_thread(
-                                    load_whisper_model,
-                                    target_whisper,
-                                    acceleration_enabled=whisper_acceleration,
-                                    runtime_profile=runtime_profile,
-                                )
-                                WHISPER_CACHE[cache_key] = w_model
-                                whisper_load_time = time.time() - t0
-                        else:
-                            t0 = time.time()
-                            w_model = await asyncio.to_thread(
-                                load_whisper_model,
-                                target_whisper,
-                                acceleration_enabled=whisper_acceleration,
-                                runtime_profile=runtime_profile,
-                            )
-                            whisper_load_time = time.time() - t0
+                        t0 = time.time()
+                        w_model = await asyncio.to_thread(
+                            load_whisper_model,
+                            target_whisper,
+                            acceleration_enabled=whisper_acceleration,
+                            runtime_profile=runtime_profile,
+                        )
+                        whisper_load_time = time.time() - t0
 
                         t_infer_start = time.perf_counter()
                         audio_res = await asyncio.to_thread(
@@ -5374,22 +5303,21 @@ async def analyze_video(
                             f"[VCE Whisper] backend={whisper_backend} device={whisper_device} "
                             f"inference={whisper_infer_time:.2f}s"
                         )
-                        if ram_mode == "ram-":
-                            if hasattr(w_model, "release"):
-                                # MLX Whisper owns a private model cache; release it before dropping the adapter.
-                                await asyncio.to_thread(w_model.release)
-                            else:
-                                # PyTorch Whisper/MPS has no .release(); synchronize before dropping references.
-                                try:
-                                    if str(getattr(w_model, "device", "")).startswith("mps"):
-                                        await asyncio.to_thread(torch.mps.synchronize)
-                                except Exception as exc:
-                                    print(f"[VCE Whisper] MPS synchronize before release failed: {exc}", flush=True)
-                            del w_model
-                            await asyncio.to_thread(
-                                release_accelerator_memory,
-                                f"after Whisper unload ({whisper_backend}/{whisper_device})",
-                            )
+                        if hasattr(w_model, "release"):
+                            # MLX Whisper owns a private model cache; release it before dropping the adapter.
+                            await asyncio.to_thread(w_model.release)
+                        else:
+                            # PyTorch Whisper/MPS has no .release(); synchronize before dropping references.
+                            try:
+                                if str(getattr(w_model, "device", "")).startswith("mps"):
+                                    await asyncio.to_thread(torch.mps.synchronize)
+                            except Exception as exc:
+                                print(f"[VCE Whisper] MPS synchronize before release failed: {exc}", flush=True)
+                        del w_model
+                        await asyncio.to_thread(
+                            release_accelerator_memory,
+                            f"after Whisper unload ({whisper_backend}/{whisper_device})",
+                        )
                         return result
                     finally:
                         _vce_whisper_finished_at = time.perf_counter()
@@ -5704,10 +5632,9 @@ async def analyze_video(
                                 _vce_scene, whisper_segments
                             )
 
-                    if ram_mode == "ram-":
-                        if "_vce_whisper_model" in locals():
-                            del _vce_whisper_model
-                        release_accelerator_memory("after concurrent Whisper inference")
+                    if "_vce_whisper_model" in locals():
+                        del _vce_whisper_model
+                    release_accelerator_memory("after concurrent Whisper inference")
                 # Sequential baseline guarantees no Whisper/VLM overlap by scheduling.
                 # Do not infer it from timestamps: report an explicit contractual zero.
                 _vce_overlap_seconds = 0.0
@@ -5807,11 +5734,10 @@ async def analyze_video(
                     cap.release()
                 print("🔓 GPU lock released.")
 
-                if ram_mode == "ram-":
-                    print("🧹 RAM- mode: unloading the VLM after processing.")
-                    vlm_engine.unload_model()
-                    release_accelerator_memory('after VLM unload')
-                    gc.collect()
+                print("🧹 RAM- mode: unloading the VLM after processing.")
+                vlm_engine.unload_model()
+                release_accelerator_memory('after VLM unload')
+                gc.collect()
 
 # TEXT_LLM_POSTPROCESS_STAGE
         text_llm_result = None
@@ -5996,7 +5922,6 @@ async def analyze_video(
         print(f"⏱️ Whisper: load={whisper_load_time:.2f}s, infer={whisper_infer_time:.2f}s")
         print(f"⏱️ VLM    : load={vlm_load_time:.2f}s, infer={vlm_infer_time:.2f}s")
         print(f"⏱️ Apple OCR: enabled={enable_apple_ocr}, infer={ocr_infer_time:.2f}s")
-        print(f"ram_mode = {ram_mode}")
         print("================================")
 
         params = {
@@ -6009,7 +5934,6 @@ async def analyze_video(
             "keyframes_per_scene": keyframes_per_scene,
             "vlm_max_tokens_scene": vlm_max_tokens_scene,
             "vlm_max_tokens_summary": vlm_max_tokens_summary,
-            "ram_mode": ram_mode,
             "runtime_profile": runtime_profile,
             "audio_track_available": audio_track_available,
             "audio_auto_skipped": audio_auto_skipped,
@@ -6088,7 +6012,6 @@ async def analyze_video(
             },
             "recognition_languages": recognition_languages,
             "recognition_language_policy": "ordered OCR and report languages; whole-file ASR with automatic language detection",
-            "ram_mode": ram_mode,
         }
         if enable_stage_timing:
             timings["stage_diagnostics"] = {
@@ -6145,7 +6068,6 @@ async def analyze_video(
                         "generate_summary": generate_summary,
                         "vlm_max_tokens_scene": vlm_max_tokens_scene,
                         "vlm_max_tokens_summary": vlm_max_tokens_summary,
-                        "ram_mode": ram_mode,
                         "inference_backend": inference_backend,
                     },
                     "timings": timings,

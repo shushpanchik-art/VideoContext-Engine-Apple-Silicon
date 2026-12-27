@@ -42,13 +42,12 @@ DEFAULT_SETTINGS = EMBEDDED_SETTINGS if EMBEDDED_SETTINGS.is_file() else ROOT / 
 REQUEST_TIMEOUT = 6 * 60 * 60
 READ_ONLY_SETTINGS = {"ffmpeg_ocr_available", "ffmpeg_ocr_reason", "retired_ocr_notice", "recognition_language_options",
                       "qwen35_text_stage_note"}
-FORM_EXCLUDE = {"video_file", "local_video_token", "video_url", "job_id", "enable_ffmpeg_ocr", "ffmpeg_ocr_workers", "ffmpeg_ocr_interval", "ffmpeg_ocr_timeout", "tesseract_timeout"}
+FORM_EXCLUDE = {"ram_mode", "ramplus_retention_policy", "video_file", "local_video_token", "video_url", "job_id", "enable_ffmpeg_ocr", "ffmpeg_ocr_workers", "ffmpeg_ocr_interval", "ffmpeg_ocr_timeout", "tesseract_timeout"}
 # The analyze endpoint's Form max_length limits can be shorter than saved prompts.
 # The local compare runner omits unchanged prompt fields and lets VCE use its persisted prompts.
 PERSISTED_PROMPT_FIELDS = {"visual_user_prompt", "summary_user_prompt"}
 COMMON_BACKEND_SETTINGS = {
     "runtime_profile": "baseline_mps_sequential",
-    "ram_mode": "ram-",
     "vlm_model": "mlx-community/Qwen3-VL-8B-Instruct-4bit",
     "text_llm_model": "mlx-community/Qwen3.5-9B-MLX-4bit",
     "whisper_model": "large",
