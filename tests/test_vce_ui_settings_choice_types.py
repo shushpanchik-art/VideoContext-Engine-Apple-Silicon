@@ -80,12 +80,13 @@ class UISettingsChoiceTypes(unittest.TestCase):
     def test_user_settings_read_ignores_legacy_memory_fields_without_write(self):
         tree = ast.parse(SOURCE.read_text())
         fn = next(n for n in tree.body if getattr(n, "name", "") == "load_user_settings")
+        helper = next(n for n in tree.body if getattr(n, "name", "") == "_vce_without_retired_visual_settings")
         with tempfile.TemporaryDirectory() as t:
             file = Path(t) / "settings.json"
             raw = b'{"ram_mode":"ram+","ramplus_retention_policy":"old","keep":42}'
             file.write_bytes(raw)
             env = dict(SETTINGS_FILE=file, Dict=Dict, Any=Any, json=json)
-            exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SOURCE), "exec"), env)
+            exec(compile(ast.Module(body=[helper, fn], type_ignores=[]), str(SOURCE), "exec"), env)
             self.assertEqual(env["load_user_settings"](), {"keep": 42})
             self.assertEqual(file.read_bytes(), raw)
 
