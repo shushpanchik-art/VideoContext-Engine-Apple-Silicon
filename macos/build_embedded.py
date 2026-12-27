@@ -21,16 +21,11 @@ ENGINE_FILES = (
     "vce_core/source_frame_clock.py",
     "vce_core/standalone_timeline.py",
     "vce_core/video_timeline_error.py",
-    "vce_core/ocr_s.py",
-    "vce_core/ocr_s_text.py",
-    "vce_core/ocr_s_visual.py",
-    "vce_core/ocr_s_model.json",
 )
 SETTINGS = "config/videocontext_settings.apple_silicon.example.json"
 LAUNCHER = f"{TEMPLATE}/Resources/start_server.command"
 PLIST = f"{TEMPLATE}/Info.plist"
 SWIFT = "macos/EmbeddedStatusBar.swift"
-NATIVE_OCR_S = "macos/OCRSFeatures.swift"
 BOOTSTRAP = "macos/embedded_runtime.py"
 
 
@@ -38,7 +33,7 @@ def committed_sources():
     git = ("/usr/bin/git", "-C", str(SOURCE))
     revision = subprocess.check_output([*git, "rev-parse", "--verify", "HEAD^{commit}"]).decode().strip()
     sources = {}
-    for name in (*ENGINE_FILES, SETTINGS, LAUNCHER, PLIST, SWIFT, NATIVE_OCR_S, BOOTSTRAP, "macos/build_embedded.py"):
+    for name in (*ENGINE_FILES, SETTINGS, LAUNCHER, PLIST, SWIFT, BOOTSTRAP, "macos/build_embedded.py"):
         data = subprocess.check_output([*git, "show", f"{revision}:{name}"])
         if (SOURCE / name).read_bytes() != data:
             raise ValueError(f"Build input differs from {revision}: {name}")
@@ -111,12 +106,6 @@ def build(runtime_app, receipt, sha256, destination, icon):
         swift_source.write_bytes(sources[SWIFT])
         run("/usr/bin/xcrun", "swiftc", "-O", swift_source,
             "-framework", "AppKit", "-framework", "WebKit", "-o", binary)
-        native = Path(build_dir) / "OCRSFeatures.swift"
-        native.write_bytes(sources[NATIVE_OCR_S])
-        helper = engine / "bin" / "ocr-s-features"
-        helper.parent.mkdir()
-        run("/usr/bin/xcrun", "swiftc", "-O", native, "-o", helper)
-        run("/usr/bin/codesign", "--force", "--sign", "-", helper)
     info = plistlib.loads(sources[PLIST])
     info.update(VCEEngineSHA256=digest(main), VCESourceCommit=revision,
                 VCERuntimeReceiptSHA256=sha256, CFBundleExecutable=binary.name)

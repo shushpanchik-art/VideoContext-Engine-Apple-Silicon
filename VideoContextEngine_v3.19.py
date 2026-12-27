@@ -5370,29 +5370,6 @@ async def analyze_video(
                 _vce_frame_prefetch_stop = None
                 _vce_frame_prefetch_thread = None
                 _vce_frame_prefetch_stats = {"worker_seconds": 0.0, "wait_seconds": 0.0, "fallback_count": 0}
-                _vce_ocr_s_selection = None
-                _vce_ocr_s_report = {"mode": "not_requested"}
-                if run_vlm and platform.system() == "Darwin":
-                    from vce_core import ocr_s
-                    if ocr_s.MODEL.is_file() and os.environ.get("VCE_DISABLE_OCR_S") != "1":
-                        def _vce_ocr_s_input():
-                            reader = _vce_open_presentation_reader()
-                            try:
-                                for scene_index, item in enumerate(scenes_raw):
-                                    limit = _vce_adaptive_keyframe_limit(item, keyframes_per_scene) if enable_adaptive_keyframes else keyframes_per_scene
-                                    yield scene_index, sample_keyframes_for_scene(reader, item, base_res=vlm_resolution, max_frames=limit)
-                            finally:
-                                reader.release()
-                        set_job_progress(job_id, "scene_analysis", None, "OCR-S: отбор кадров для VLM", indeterminate=True, stage_index=4, stage_count=6)
-                        try:
-                            _vce_ocr_s_selection, _vce_ocr_s_report = await asyncio.to_thread(
-                                ocr_s.select_video, _vce_ocr_s_input(), cancel_event)
-                            first_frame_img = None  # Summary may reuse the first selected image, not bypass the gate.
-                        except InterruptedError:
-                            raise HTTPException(status_code=409, detail="Распознавание остановлено пользователем")
-                        except Exception as exc:
-                            _vce_ocr_s_report = {"mode": "baseline_fallback", "reason": type(exc).__name__}
-                            print(f"[OCR-S] Сохранён обычный маршрут: {type(exc).__name__}", flush=True)
                 if not skip_visual and run_vlm and _vce_prefetch_available():
                     (
                         _vce_frame_prefetch_queue,
@@ -5500,11 +5477,7 @@ async def analyze_video(
                                 )
 
                         if keyframes:
-                            selected_indices = None if _vce_ocr_s_selection is None else _vce_ocr_s_selection[idx]
-                            images = [kf["image"] for i, kf in enumerate(keyframes)
-                                      if selected_indices is None or i in selected_indices]
-                            if selected_indices is not None and first_frame_img is None and images:
-                                first_frame_img = images[0]
+                            images = [kf["image"] for kf in keyframes]
 
                             full_visual_prompt = BASE_VISUAL_PROMPT
                             if visual_user_prompt.strip():
@@ -6055,7 +6028,6 @@ async def analyze_video(
                         "max_scene_duration": max_scene_duration,
                         "analysis_mode": analysis_mode,
                         "run_vlm": run_vlm,
-                        "ocr_s": locals().get("_vce_ocr_s_report", {"mode": "not_requested"}),
                         "keyframes_per_scene": keyframes_per_scene,
 
                         "enable_apple_ocr": enable_apple_ocr,
