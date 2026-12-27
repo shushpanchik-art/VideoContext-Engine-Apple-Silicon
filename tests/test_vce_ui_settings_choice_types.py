@@ -51,7 +51,7 @@ class UISettingsChoiceTypes(unittest.TestCase):
             raw = b'{"keep": "unchanged"}\n'
             config.write_bytes(raw)
             save = route(tmp)
-            for key in ("analysis_mode","domain_profile","runtime_profile","ram_mode","inference_backend",
+            for key in ("analysis_mode","domain_profile","runtime_profile","inference_backend",
                         "llama_cpp_vlm_model","llama_cpp_vlm_mmproj","llama_cpp_text_llm_model","vlm_model","whisper_model"):
                 for value in ([], {}, True, 1, None):
                     with self.subTest(key=key,value=value):
@@ -59,6 +59,34 @@ class UISettingsChoiceTypes(unittest.TestCase):
                             asyncio.run(save({key: value}))
                         self.assertEqual(ctx.exception.status_code, 422)
                         self.assertEqual(config.read_bytes(), raw)
+
+    def test_retired_memory_settings_inert_and_removed_on_ordinary_save(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            config = tmp / "videocontext_settings.json"
+            raw = b'{"ram_mode":"ram+","ramplus_retention_policy":"old","keep":42,"whisper_model":"small"}'
+            config.write_bytes(raw)
+            save = route(tmp)
+            for value in ("ram+", "ram-", None, {}, 1):
+                out = asyncio.run(save({"ram_mode": value, "ramplus_retention_policy": value}))
+                self.assertTrue(out["ok"])
+                self.assertEqual(out["settings"], {})
+                self.assertEqual(config.read_bytes(), raw)
+            out = asyncio.run(save({"ram_mode": "ram+", "whisper_model": "large"}))
+            self.assertEqual(out["settings"], {"whisper_model": "large"})
+            self.assertEqual(json.loads(config.read_text()), {"keep": 42, "whisper_model": "large"})
+
+    def test_user_settings_read_ignores_legacy_memory_fields_without_write(self):
+        tree = ast.parse(SOURCE.read_text())
+        fn = next(n for n in tree.body if getattr(n, "name", "") == "load_user_settings")
+        with tempfile.TemporaryDirectory() as t:
+            file = Path(t) / "settings.json"
+            raw = b'{"ram_mode":"ram+","ramplus_retention_policy":"old","keep":42}'
+            file.write_bytes(raw)
+            env = dict(SETTINGS_FILE=file, Dict=Dict, Any=Any, json=json)
+            exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SOURCE), "exec"), env)
+            self.assertEqual(env["load_user_settings"](), {"keep": 42})
+            self.assertEqual(file.read_bytes(), raw)
 
     def test_valid_values_and_language_list_still_save(self):
         with tempfile.TemporaryDirectory() as t:

@@ -120,7 +120,7 @@ class UnifiedEngineTests(unittest.TestCase):
 
         ns = definitions(
             "lifespan", asynccontextmanager=asynccontextmanager, FastAPI=object,
-            VCE_VERIFY_INSTALL=True, VCE_EMBEDDED_LOCAL=True, WHISPER_CACHE={},
+            VCE_VERIFY_INSTALL=True, VCE_EMBEDDED_LOCAL=True,
             _vce_cleanup_stale_temp_artifacts=unexpected, load_whisper_model=unexpected,
             setting=lambda *_: "ram+", gc=SimpleNamespace(collect=lambda: None),
             get_vlm_engine=lambda: SimpleNamespace(load_model=unexpected, unload_model=lambda: None),
@@ -129,9 +129,30 @@ class UnifiedEngineTests(unittest.TestCase):
 
         async def verify():
             async with ns["lifespan"](object()):
-                self.assertEqual(ns["WHISPER_CACHE"], {})
+                self.assertNotIn("WHISPER_CACHE", ns)
 
         asyncio.run(verify())
+
+    def test_ordinary_startup_never_preloads_legacy_ram_plus(self):
+        events = []
+        def unexpected(*_args, **_kwargs):
+            self.fail("ordinary startup must not preload weights")
+        ns = definitions(
+            "lifespan", asynccontextmanager=asynccontextmanager, FastAPI=object,
+            VCE_VERIFY_INSTALL=False, VCE_EMBEDDED_LOCAL=True, Path=Path,
+            _vce_cleanup_stale_temp_artifacts=lambda **_: events.append("temp_cleanup"),
+            load_whisper_model=unexpected, setting=lambda *_: "ram+",
+            gc=SimpleNamespace(collect=lambda: events.append("gc")),
+            get_vlm_engine=lambda: SimpleNamespace(load_model=unexpected,
+                                                   unload_model=lambda: events.append("unload")),
+            release_accelerator_memory=lambda _: events.append("release"),
+        )
+        async def verify():
+            async with ns["lifespan"](object()):
+                self.assertEqual(events, ["temp_cleanup"])
+                self.assertNotIn("WHISPER_CACHE", ns)
+        asyncio.run(verify())
+        self.assertEqual(events, ["temp_cleanup", "unload", "release", "gc"])
 
     def test_both_detectors_close_adjacent_intervals_and_include_tail(self):
         expected = [

@@ -32,8 +32,18 @@ FIELDS = {
     "summary_user_prompt", "text_llm_enabled", "text_llm_model", "text_llm_max_tokens",
     "skip_audio", "skip_visual", "runtime_profile", "enable_mlx_whisper",
     "enable_ocr_cache", "enable_stage_timing", "enable_fast_scene_detection",
-    "enable_adaptive_keyframes", "ram_mode", "recognition_languages_json",
+    "enable_adaptive_keyframes", "recognition_languages_json",
 }
+
+RETIRED_MEMORY_FIELDS = {"ram_mode", "ramplus_retention_policy"}
+
+
+def reject_retired_memory_override(overrides, profile_name=None):
+    retired = sorted(RETIRED_MEMORY_FIELDS.intersection(overrides))
+    if retired:
+        location = f" в профиле {profile_name!r}" if profile_name else ""
+        raise ValueError(f"Настройки режима памяти удалены{location}: {', '.join(retired)}. Сравнение RAM+ и RAM− больше недоступно.")
+
 
 PROMPT_LIMITS = {
     "visual_user_prompt": 1000,
@@ -86,6 +96,7 @@ def load_profiles(path):
             raise ValueError(f"Повторяется имя профиля: {name}")
         if not isinstance(overrides, dict):
             raise ValueError(f"settings профиля {name!r} должен быть объектом.")
+        reject_retired_memory_override(overrides, profile_name=name)
         if "enable_ffmpeg_ocr" in overrides:
             value = str(overrides["enable_ffmpeg_ocr"]).strip().lower()
             if value in TRUE_VALUES:
@@ -130,6 +141,7 @@ def get_server_settings(base_url, timeout):
 
 
 def effective_settings(base, overrides):
+    reject_retired_memory_override(overrides)
     if str(overrides.get("enable_ffmpeg_ocr", base.get("enable_ffmpeg_ocr"))).strip().lower() in TRUE_VALUES:
         raise ValueError("Дополнительный OCR удалён. Для новых анализов выберите Apple Vision.")
     # Validate only prompts explicitly authored in this profile. Saved prompts can

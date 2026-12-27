@@ -33,7 +33,7 @@ from vce_core.benchmark_contract import flatten_timing_metrics, skipped_stages
 
 DEFAULT_API = "http://127.0.0.1:7555"
 DEFAULT_SETTINGS = Path.home() / "VideoContext-Engine" / "videocontext_settings.json"
-FORM_EXCLUDE = {"video_file", "local_video_token", "video_url", "job_id"}
+FORM_EXCLUDE = {"ram_mode", "ramplus_retention_policy", "video_file", "local_video_token", "video_url", "job_id"}
 # The analyze endpoint's Form max_length limits can be shorter than saved prompts.
 # The local compare runner omits unchanged prompt fields and lets VCE use its persisted prompts.
 PERSISTED_PROMPT_FIELDS = {"visual_user_prompt", "summary_user_prompt"}

@@ -117,7 +117,7 @@ class BackendCleanupTests(unittest.TestCase):
         yielded = next(i for i, n in enumerate(lifespan.body)
                        if isinstance(n, ast.Expr) and isinstance(n.value, ast.Yield))
         engine = types.SimpleNamespace(unload_model=Mock())
-        self.ns.update(vlm_engine=engine, WHISPER_CACHE={})
+        self.ns.update(vlm_engine=engine)
         exec(compile(ast.Module(body=lifespan.body[yielded+1:], type_ignores=[]),
                      '<shutdown>', 'exec'), self.ns)
         engine.unload_model.assert_called_once()
@@ -161,12 +161,27 @@ class BackendCleanupTests(unittest.TestCase):
 
     def test_ram_minus_final_cleanup_retained_for_previously_cached_model(self):
         analyze = next(n for n in TREE.body if getattr(n,'name','') == 'analyze_video')
-        candidates = [n for n in ast.walk(analyze) if isinstance(n,ast.If) and any(isinstance(x,ast.Constant) and x.value == '🧹 RAM- mode: unloading the VLM after processing.' for x in ast.walk(n))]
-        final = min(candidates,key=lambda n:len(list(ast.walk(n))))
+        markers = []
+        for parent in ast.walk(analyze):
+            for field in ("body", "orelse", "finalbody"):
+                body = getattr(parent, field, None)
+                if not isinstance(body, list):
+                    continue
+                for i, node in enumerate(body):
+                    if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                        and any(isinstance(x, ast.Constant) and
+                                x.value == "🧹 RAM- mode: unloading the VLM after processing."
+                                for x in node.value.args)):
+                        markers.append(body[i:i+4])
+        self.assertEqual(len(markers), 1)
+        final = markers[0]
+        self.assertEqual(len(final), 4)
+        self.assertEqual([ast.unparse(n) for n in final[1:]],
+                         ["vlm_engine.unload_model()", "release_accelerator_memory('after VLM unload')", "gc.collect()"])
         engine = types.SimpleNamespace(unload_model=Mock())
-        self.ns.update(ram_mode='ram-',run_vlm=False,vlm_engine=engine)
+        self.ns.update(run_vlm=False, vlm_engine=engine)
         with contextlib.redirect_stdout(io.StringIO()):
-            exec(compile(ast.Module(body=[final],type_ignores=[]),'<job-final>', 'exec'),self.ns)
+            exec(compile(ast.Module(body=final,type_ignores=[]),'<job-final>', 'exec'),self.ns)
         engine.unload_model.assert_called_once()
         self.assertEqual(self.backend_imports, [])
 

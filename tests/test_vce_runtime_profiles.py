@@ -107,7 +107,7 @@ class TestRuntimeProfiles(unittest.TestCase):
             "runtime_profile", "enable_fast_scene_detection",
         ):
             self.assertIn(f'setting("{key}",', self.source)
-        self.assertIn('setting("ram_mode", "ram-")', self.source)
+        self.assertNotIn('setting("ram_mode",', self.source)
         self.assertIn('setting("llama_cpp_vlm_context", 8192)', self.source)
         self.assertIn('enable_mlx_whisper: Optional[bool] = Form(None', self.source)
 
@@ -121,7 +121,7 @@ class TestRuntimeProfiles(unittest.TestCase):
         self.assertIn('value="mlx_parallel"', self.ui)
         self.assertIn("runtime_profile: document.getElementById('cfg-runtime-profile').value", self.ui)
         self.assertNotIn('id="cfg-mlx-whisper"', self.ui)
-        self.assertIn('id="cfg-ram-mode"', self.ui)
+        self.assertNotIn('id="cfg-ram-mode"', self.ui)
 
     def test_analysis_does_not_expose_the_removed_domain_profile(self):
         analyze = self.function_source("analyze_video")
