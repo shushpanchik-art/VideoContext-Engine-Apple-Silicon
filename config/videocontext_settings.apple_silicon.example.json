@@ -29,7 +29,6 @@
   "generate_summary": true,
   "ram_mode": "ram-",
   "mlx_device": "auto",
-  "apple_ocr_recognition_level": "accurate",
   "apple_ocr_languages": [
     "ru-RU",
     "en-US"
