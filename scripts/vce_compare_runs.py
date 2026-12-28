@@ -37,6 +37,17 @@ FIELDS = {
 
 RETIRED_MEMORY_FIELDS = {"ram_mode", "ramplus_retention_policy"}
 
+RETIRED_SCENE_FIELDS = {"enable_fast_scene_detection", "enable_adaptive_keyframes"}
+
+
+def reject_retired_scene_override(overrides, profile_name=None):
+    for key in sorted(RETIRED_SCENE_FIELDS & overrides.keys()):
+        value = overrides[key]
+        if value is None or str(value).strip().lower() in FALSE_VALUES:
+            continue
+        location = f" в профиле {profile_name!r}" if profile_name else ""
+        raise ValueError(f"Настройка {key} удалена{location}; сравнение недоступно.")
+
 
 def reject_retired_memory_override(overrides, profile_name=None):
     retired = sorted(RETIRED_MEMORY_FIELDS.intersection(overrides))
@@ -97,6 +108,7 @@ def load_profiles(path):
         if not isinstance(overrides, dict):
             raise ValueError(f"settings профиля {name!r} должен быть объектом.")
         reject_retired_memory_override(overrides, profile_name=name)
+        reject_retired_scene_override(overrides, profile_name=name)
         if "enable_ffmpeg_ocr" in overrides:
             value = str(overrides["enable_ffmpeg_ocr"]).strip().lower()
             if value in TRUE_VALUES:
@@ -142,6 +154,7 @@ def get_server_settings(base_url, timeout):
 
 def effective_settings(base, overrides):
     reject_retired_memory_override(overrides)
+    reject_retired_scene_override(overrides)
     if str(overrides.get("enable_ffmpeg_ocr", base.get("enable_ffmpeg_ocr"))).strip().lower() in TRUE_VALUES:
         raise ValueError("Дополнительный OCR удалён. Для новых анализов выберите Apple Vision.")
     # Validate only prompts explicitly authored in this profile. Saved prompts can
@@ -155,6 +168,8 @@ def effective_settings(base, overrides):
     if base.get("recognition_languages") and "recognition_languages_json" not in merged:
         merged["recognition_languages_json"] = base["recognition_languages"]
     merged.update(overrides)
+    for key in RETIRED_SCENE_FIELDS:
+        merged.pop(key, None)
     if "runtime_profile" in merged:
         if "enable_mlx_whisper" not in overrides:
             merged.pop("enable_mlx_whisper", None)
