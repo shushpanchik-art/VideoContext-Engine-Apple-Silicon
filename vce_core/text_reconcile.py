@@ -330,6 +330,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     clean_points: Dict[int, Dict[str, Any]] = {}
     other_points = []
     seen_by_scene = set()
+    rejected_by_scene: Dict[int, set[str]] = {}
     for point in point_records:
         if not isinstance(point, dict):
             continue
@@ -352,6 +353,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         evidence = _get_supported_sources(text_value, seg)
         # When a claim cannot stand on its own, keep the complete spoken quote.
         if not evidence:
+            rejected_by_scene.setdefault(sid, set()).add(_statement_key(text_value))
             src = _field_sources(seg)
             speech = src["speech"]
             if speech:
@@ -562,6 +564,55 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         unique.setdefault((_norm(point["text"]), frozenset(_values(point["text"]))), point)
     payload["key_points"] = list(unique.values())
     _append_ocr_observations(payload["key_points"], source_by_id, ordered_ids)
+
+    # A claim rejected by the existing key-point evidence gate must not
+    # reappear verbatim as a fact in a different derived report field.
+    # Do not apply a new literal-only rule to ordinary summaries/paraphrases.
+    def _without_rejected(value, rejected):
+        if not isinstance(value, str) or not rejected:
+            return value
+        parts = re.split(r"(?<=[.!?。！？])\s+|\n+", value)
+        kept = [part for part in parts if _statement_key(part) not in rejected]
+        return value if len(kept) == len(parts) else " ".join(kept).strip()
+
+    def _accepted_text(sid=None):
+        for point in payload["key_points"]:
+            point_sid = point["scene_id"]
+            if sid is not None and point_sid != sid:
+                continue
+            if _get_supported_sources(point["text"], source_by_id[point_sid]):
+                return point["text"]
+        return ""
+
+    def _filtered_items(items, rejected):
+        result = []
+        for original in items:
+            kept = _without_rejected(original, rejected)
+            if kept == original or kept:
+                result.append(kept)
+        return result
+
+    for sid, rejected in rejected_by_scene.items():
+        scene = enrich_by_id.get(sid)
+        if scene is None:
+            continue
+        for field in ("topic", "improved_description"):
+            original = scene[field]
+            kept = _without_rejected(original, rejected)
+            if kept != original:
+                scene[field] = kept or _accepted_text(sid)
+        scene["key_points"] = _filtered_items(scene["key_points"], rejected)
+
+    rejected_globally = {
+        claim for claims in rejected_by_scene.values() for claim in claims
+        if not any(_get_supported_sources(claim, seg) for seg in source_by_id.values())
+    }
+    summary = payload.get("executive_summary")
+    kept_summary = _without_rejected(summary, rejected_globally)
+    if kept_summary != summary:
+        payload["executive_summary"] = kept_summary or _accepted_text()
+    if rejected_globally and isinstance(payload.get("topics"), list):
+        payload["topics"] = _filtered_items(payload["topics"], rejected_globally)
     return payload
 
 def _append_ocr_observations(points, source_by_id, ordered_ids):
