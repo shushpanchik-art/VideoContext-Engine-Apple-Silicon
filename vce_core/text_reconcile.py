@@ -578,6 +578,8 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
     def _without_rejected(value, rejected):
         if not isinstance(value, str) or not rejected:
             return value
+        if _statement_key(value) in rejected:
+            return ""
         parts = re.split(r"(?<=[.!?。！？])\s+|\n+", value)
         kept = [part for part in parts if _statement_key(part) not in rejected]
         return value if len(kept) == len(parts) else " ".join(kept).strip()
