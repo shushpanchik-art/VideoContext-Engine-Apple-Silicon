@@ -3057,14 +3057,25 @@ def run_text_llm_postprocess(
         if progress_callback:
             progress_callback("loaded", 0, 0.0)
 
-        def make_context(text_limits: tuple[int, int, int]) -> Dict[str, Any]:
+        def make_context(text_limits: tuple[int, int, int]) -> tuple[Dict[str, Any], bool]:
             audio_limit, ocr_limit, visual_limit = text_limits
             context_segments = []
+            metadata_clipped = (
+                len(str(source_name or "").strip()) > 500
+                or len(str(existing_summary or "").strip()) > 4000
+            )
             for seg in segments:
                 tags = seg.get("visual_tags") if isinstance(seg.get("visual_tags"), dict) else {}
                 compact_tags = {}
+                metadata_clipped |= len(tags) > 12
                 for key, val in list(tags.items())[:12]:
-                    compact_tags[str(key)[:80]] = _text_llm_clip(val, 120)
+                    tag_key = str(key)
+                    compact_key = tag_key[:80]
+                    metadata_clipped |= (
+                        len(tag_key) > 80 or compact_key in compact_tags
+                        or len(str(val or "").strip()) > 120
+                    )
+                    compact_tags[compact_key] = _text_llm_clip(val, 120)
                 context_segments.append({
                     "scene_id": int(seg.get("scene_id", 0) or 0),
                     "start": round(float(seg.get("start", 0) or 0), 2),
@@ -3079,17 +3090,17 @@ def run_text_llm_postprocess(
                 "duration_seconds": round(float(video_duration or 0), 2),
                 "existing_summary": _text_llm_clip(existing_summary, 4000),
                 "scenes": context_segments,
-            }
+            }, metadata_clipped
 
         limits = (600, 650, 650)
         context_max_chars = max(0, int(setting("text_llm_context_max_chars", 47000) or 0))
         context_max_scenes = max(0, int(setting("text_llm_context_max_scenes", 80) or 0))
-        context = make_context(limits)
+        context, metadata_clipped = make_context(limits)
         context_json = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
         for smaller in ((360, 400, 400), (220, 250, 250), (140, 160, 160)):
             if context_max_chars == 0 or len(context_json) <= context_max_chars:
                 break
-            context = make_context(smaller)
+            context, metadata_clipped = make_context(smaller)
             context_json = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
         total_context_scenes = len(context["scenes"])
         if context_max_scenes > 0 and len(context.get("scenes", [])) > context_max_scenes:
@@ -3101,7 +3112,7 @@ def run_text_llm_postprocess(
             }))
             context["scenes"] = [all_scenes[i] for i in indices]
             context_json = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
-        clipped_fields = any(
+        clipped_fields = metadata_clipped or any(
             str(scene.get(key, "")).endswith(" …[обрезано]")
             for scene in context["scenes"] for key in ("transcript", "ocr_text", "visual_description")
         )
