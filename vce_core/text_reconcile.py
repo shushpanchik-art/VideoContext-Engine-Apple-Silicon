@@ -4,6 +4,8 @@ import re
 import unicodedata
 from typing import Any, Dict, List
 
+_STANDARD_NAME = re.compile(r"(?:\bГОСТ\b|\bСП\s*\d|\bSP\s*\d|\bСНиП\b|\bISO\s*\d|\bIEC\s*\d|\bEN\s*\d|\bASTM\b|\bANSI\b)", re.I)
+
 
 def postprocess_text_llm_payload(payload, segments, original_summary=""):
     """Run the full deterministic post-processing chain in engine order."""
@@ -470,8 +472,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         accepted.append(point)
 
     # Verify entity references against the source scenes.
-    standard_name = re.compile(r"(?:\bГОСТ\b|\bСП\s*\d|\bSP\s*\d|\bСНиП\b|\bISO\s*\d|\bIEC\s*\d|\bEN\s*\d|\bASTM\b|\bANSI\b)", re.I)
-    fixed_entities: Dict[str, Dict[str, Any]] = {}
+    fixed_entities: Dict[tuple[str, str], Dict[str, Any]] = {}
     raw_entities = payload.get("entities", []) if isinstance(payload.get("entities"), list) else []
     for entity in raw_entities:
         if not isinstance(entity, dict) or not str(entity.get("name", "")).strip():
@@ -479,6 +480,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         name = re.sub(r"\s+", " ", str(entity["name"])).strip()[:200]
         n = _norm(name)
         compact_name = n.replace(" ", "")
+        is_standard = _STANDARD_NAME.search(name) is not None
         if re.fullmatch(r"(?:ai)?иипомощник|иипомощник|aиипомощник|aiиипомощник", compact_name, re.I):
             continue  # Generic UI label, not a named entity.
         try:
@@ -486,30 +488,34 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
             input_ids = input_ids if isinstance(input_ids, list) else []
         except Exception:
             input_ids = []
+        literal = _report_entity_name_pattern(name) if is_standard else None
+
+        def entity_present(seg):
+            if literal is not None:
+                return any(literal.search(source) is not None for source in _field_sources(seg).values())
+            return compact_name in _norm(_source_text(seg)).replace(" ", "")
+
         ids = []
         for raw_id in input_ids:
             try: sid = int(raw_id)
             except (TypeError, ValueError): continue
             if sid not in source_by_id: continue
-            src_blob = _norm(_source_text(source_by_id[sid]))
-            if n.replace(" ", "") in src_blob.replace(" ", ""):
+            if entity_present(source_by_id[sid]):
                 if sid not in ids:
                     ids.append(sid)
         if not ids:
             for sid in ordered_ids:
-                blob = _norm(_source_text(source_by_id[sid])).replace(" ", "")
-                match = n.replace(" ", "") in blob
-                if match:
+                if entity_present(source_by_id[sid]):
                     ids.append(sid)
         # No source-backed scene reference means this entity is not supported by the supplied evidence.
         if not ids:
             continue
         entity_type = str(entity.get("type", "other") or "other").strip().lower()[:80]
-        if standard_name.search(name):
+        if is_standard:
             entity_type = "standard"
         elif entity_type in {"regulatory document", "regulation document", "normative document", "нормативный документ"}:
             entity_type = "standard"
-        key = _norm(name)
+        key = ("standard", " ".join(name.split()).casefold()) if is_standard else ("legacy", _norm(name))
         if key not in fixed_entities:
             fixed_entities[key] = {"name": name, "type": entity_type, "scene_ids": sorted(set(ids))[:30]}
         else:
@@ -657,7 +663,10 @@ def _report_entity_name_pattern(name):
     _report_tokens = name.strip().split()
     if not _report_tokens:
         return None
-    return _report_re.compile(r"(?i)(?<![\w])" + r"\s+".join(_report_re.escape(_report_t) for _report_t in _report_tokens) + r"(?![\w])")
+    pattern = r"(?i)(?<![\w])" + r"\s+".join(_report_re.escape(_report_t) for _report_t in _report_tokens) + r"(?![\w])"
+    if _STANDARD_NAME.search(name) and name.strip()[-1:].isdigit():
+        pattern += r"(?!\.\d)"
+    return _report_re.compile(pattern)
 
 def _link_entities_to_source_scenes(payload, segments):
     """Add scene IDs only when an entity's literal name is visible in that scene's OCR."""

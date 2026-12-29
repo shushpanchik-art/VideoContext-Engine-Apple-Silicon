@@ -67,13 +67,6 @@
   ],
   "entities": [
     {
-      "name": "СП 1.13.130.2020",
-      "type": "standard",
-      "scene_ids": [
-        4
-      ]
-    },
-    {
       "name": "CADLib",
       "type": "software",
       "scene_ids": [
