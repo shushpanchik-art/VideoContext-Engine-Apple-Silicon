@@ -4,7 +4,8 @@ import re
 import unicodedata
 from typing import Any, Dict, List
 
-_STANDARD_NAME = re.compile(r"(?:\bГОСТ\b|\bСП\s*\d|\bSP\s*\d|\bСНиП\b|\bISO\s*\d|\bIEC\s*\d|\bEN\s*\d|\bASTM\b|\bANSI\b)", re.I)
+def _is_standard_name(name):
+    return re.search(r"(?:\bГОСТ\b|\bСП\s*\d|\bSP\s*\d|\bСНиП\b|\bISO\s*\d|\bIEC\s*\d|\bEN\s*\d|\bASTM\b|\bANSI\b)", name, re.I) is not None
 
 
 def postprocess_text_llm_payload(payload, segments, original_summary=""):
@@ -480,7 +481,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
         name = re.sub(r"\s+", " ", str(entity["name"])).strip()[:200]
         n = _norm(name)
         compact_name = n.replace(" ", "")
-        is_standard = _STANDARD_NAME.search(name) is not None
+        is_standard = _is_standard_name(name)
         if re.fullmatch(r"(?:ai)?иипомощник|иипомощник|aиипомощник|aiиипомощник", compact_name, re.I):
             continue  # Generic UI label, not a named entity.
         try:
@@ -664,7 +665,7 @@ def _report_entity_name_pattern(name):
     if not _report_tokens:
         return None
     pattern = r"(?i)(?<![\w])" + r"\s+".join(_report_re.escape(_report_t) for _report_t in _report_tokens) + r"(?![\w])"
-    if _STANDARD_NAME.search(name) and name.strip()[-1:].isdigit():
+    if _is_standard_name(name) and name.strip()[-1:].isdigit():
         pattern += r"(?!\.\d)"
     return _report_re.compile(pattern)
 
