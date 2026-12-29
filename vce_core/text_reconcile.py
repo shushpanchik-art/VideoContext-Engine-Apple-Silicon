@@ -373,7 +373,7 @@ def reconcile_text_llm_result(payload: Dict[str, Any], segments: List[Dict[str, 
                         continue
                 else:
                     compact_source = re.sub(r"\[Кадр\s+[^\]]+\]\s*", "", src[kind], flags=re.I)
-                    compact_source = re.split(r"[\n.!?]+", compact_source, maxsplit=1)[0].strip()
+                    compact_source = re.split(r"[\n!?]+|(?<!\d)\.|\.(?!\d)", compact_source, maxsplit=1)[0].strip()
                 if not compact_source or len(compact_source) > 220:
                     continue
                 text_value = _compact(compact_source, 220)
